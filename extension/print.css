@@ -1,0 +1,12 @@
+@page { size: A4; margin: 18mm 16mm; }
+html, body { margin: 0; padding: 0; background: white; color: black; }
+body { font: 12pt/1.65 "Noto Serif CJK TC", "PingFang TC", "Microsoft JhengHei", serif; }
+main { max-width: 178mm; margin: auto; }
+.book-section { break-before: page; overflow-wrap: anywhere; }
+.book-section:first-child { break-before: auto; }
+img, svg { max-width: 100%; height: auto; }
+h1, h2, h3, h4, h5, h6 { break-after: avoid; }
+p { orphans: 3; widows: 3; }
+table { max-width: 100%; border-collapse: collapse; }
+tr, img, svg { break-inside: avoid; }
+@media screen { body { padding: 18mm 16mm; } }

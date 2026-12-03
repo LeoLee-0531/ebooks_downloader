@@ -1,9 +1,14 @@
 {
   "manifest_version": 3,
   "name": "博客來電子書下載工具",
-  "version": "1.1.0",
-  "description": "在博客來電子書閱讀器一鍵下載並合併成 PDF，無需安裝其他工具",
-  "permissions": ["tabs", "downloads"],
+  "version": "1.3.4",
+  "description": "在博客來閱讀器將固定版面圖片或重新排版文字 EPUB 下載為 PDF",
+  "permissions": [
+    "tabs",
+    "downloads",
+    "offscreen",
+    "debugger"
+  ],
   "host_permissions": [
     "*://*.books.com.tw/*",
     "*://streaming-ebook.books.com.tw/*"
@@ -13,8 +18,27 @@
   },
   "content_scripts": [
     {
-      "matches": ["*://*.books.com.tw/*"],
-      "js": ["lib/pdf-lib.min.js", "content.js"],
+      "matches": [
+        "https://viewer-ebook.books.com.tw/viewer/epub_v3/*"
+      ],
+      "js": [
+        "reader-bridge.js",
+        "reflow-fonts.js",
+        "reflow-export.js"
+      ],
+      "run_at": "document_start",
+      "all_frames": false,
+      "world": "MAIN"
+    },
+    {
+      "matches": [
+        "*://*.books.com.tw/*"
+      ],
+      "js": [
+        "lib/pdf-lib.min.js",
+        "reflow-plan.js",
+        "content.js"
+      ],
       "run_at": "document_idle",
       "all_frames": true
     }
