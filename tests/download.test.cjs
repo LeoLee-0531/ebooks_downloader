@@ -5,8 +5,13 @@ const vm = require('node:vm');
 const path = require('node:path');
 const PDFLib = require('../extension/lib/pdf-lib.min.js');
 
+const crypto = require('node:crypto');
+
 const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aX1sAAAAASUVORK5CYII=', 'base64');
 const base = 'https://streaming-ebook.books.com.tw/book/item/';
+// Both products wait 500 ms before retrying a failed page (`await sleep(500)`); tests shorten only that wait.
+const RETRY_WAIT_MS = 500;
+const fastRetry = (fn, ms, ...args) => setTimeout(fn, ms === RETRY_WAIT_MS ? 1 : ms, ...args);
 
 function load(file, respond, extra = {}) {
   const requests = [], logs = [], downloads = [], messages = [];
@@ -18,7 +23,7 @@ function load(file, respond, extra = {}) {
   const context = vm.createContext({
     Uint8Array, URL, URLSearchParams, AbortController, DOMException, window, unsafeWindow: window,
     document: { documentElement: {}, getElementById: () => ({ innerHTML: '' }) },
-    MutationObserver: class { observe() {} }, setInterval() {}, clearInterval, setTimeout, clearTimeout,
+    MutationObserver: class { observe() {} }, setInterval() {}, clearInterval, setTimeout: fastRetry, clearTimeout,
     console: { debug() {} },
     atob: value => Buffer.from(value, 'base64').toString('binary'),
     chrome: { runtime: { id: 'test', sendMessage(msg, cb) {
@@ -46,21 +51,15 @@ function load(file, respond, extra = {}) {
     setProgress = setStatus = () => {};
     window.test = { buildTemplate, getPageUrl, fetchPageImage, embedPageImage, addUrl, downloadChapters,
       boundedRequest, debugLog, diagnosticLines, captured, sanitizeName, addChapterRow,
-      downloadWholeBook: typeof downloadWholeBook === 'function' ? downloadWholeBook : null,
-      downloadManualChapters: typeof downloadManualChapters === 'function' ? downloadManualChapters : null,
+      downloadWholeBook, downloadManualChapters, downloadSelectedToc, planManualRows, fetchBookMeta, gmGet,
       readerRequest,
       setReaderRequest(fn) { readerRequest = fn; },
-      setLayoutControl(control) {
-        const original = document.getElementById;
-        document.getElementById = id => id === 'UiObj-panel-spread-switch' ? control : original(id);
-      },
+      // Text EPUB export exists only in the extension (it needs chrome.debugger).
       downloadReflowChapters: typeof downloadReflowChapters === 'function' ? downloadReflowChapters : null,
-      downloadSelectedToc: typeof downloadSelectedToc === 'function' ? downloadSelectedToc : null,
       setToc(names, selected) {
         tocNodes = names.map((name, idx) => ({ idx, name, indent: 0, level: 0 }));
         tocSelected.clear(); selected.forEach(i => tocSelected.add(i));
       },
-      planManualRows: typeof planManualRows === 'function' ? planManualRows : null,
       useRealDownloadPdf() { downloadPdf = realDownloadPdf; },
       start() { taskController = new AbortController(); },
       stop() { taskController.abort(); },
@@ -70,11 +69,10 @@ ${marker}`), context);
   return { api: window.test, requests, messages, logs, downloads, window, emit: event => { for (const listener of listeners) listener(event); } };
 }
 
-// The real extension/reader-bridge.js over a fixed-layout book whose section i shows signed page i.
-// `name` gives section i's image file name; `signed` adds the book-wide checksum.
-function readerBridge(pages = 5, name = page => page === 0 ? 'cover.jpg' : `i-${String(page).padStart(3, '0')}.jpg`, signed = true) {
-  let location = 0, listener, serial = 0;
-  const pending = new Map(), operations = [];
+// A fresh fixed-layout reader page whose section i shows page i. `name` gives section i's image file name;
+// `signed` adds the book-wide checksum. Only the reader objects both bridges use are modelled.
+function fakeReader(pages = 5, name = page => page === 0 ? 'cover.jpg' : `i-${String(page).padStart(3, '0')}.jpg`, signed = true) {
+  let location = 0;
   const url = page => `${base}${name(page)}?${signed ? 'checksum=book&' : ''}DownloadToken=page-${page}`;
   const get = value => {
     const index = typeof value === 'number' ? value : Number(String(value).match(/section-(\d+)\.xhtml/)?.[1]);
@@ -94,46 +92,100 @@ function readerBridge(pages = 5, name = page => page === 0 ? 'cover.jpg' : `i-${
   const window = {
     location: { origin: 'https://viewer-ebook.books.com.tw', search: '' },
     jQuery: { epubViewer: { serverData: { bookInfo: { book } }, children: { panelManager: { children: { panelInfo: { children } } } } } },
-    addEventListener: (type, fn) => { if (type === 'message') listener = fn; }, removeEventListener() {},
-    postMessage: msg => { if (msg.source === 'BOOKS_DOWNLOADER_READER_RESPONSE') { pending.get(msg.id)(msg); pending.delete(msg.id); } },
+    addEventListener() {}, removeEventListener() {},
   };
   window.top = window.self = window;
+  return { window, url, rendition };
+}
+
+// The real extension/reader-bridge.js over a fakeReader page, driven through its postMessage protocol.
+function readerBridge(pages, name, signed) {
+  const reader = fakeReader(pages, name, signed);
+  let listener, serial = 0;
+  const pending = new Map(), operations = [];
+  Object.assign(reader.window, {
+    addEventListener: (type, fn) => { if (type === 'message') listener = fn; },
+    postMessage: msg => { if (msg.source === 'BOOKS_DOWNLOADER_READER_RESPONSE') { pending.get(msg.id)(msg); pending.delete(msg.id); } },
+  });
   vm.runInContext(fs.readFileSync(path.join(__dirname, '../extension/reader-bridge.js'), 'utf8'), vm.createContext({
-    window, URLSearchParams, clearTimeout, setTimeout: (fn, ms) => setTimeout(fn, ms >= 30000 ? ms : Math.min(ms, 1)),
+    window: reader.window, URLSearchParams, clearTimeout, setTimeout: (fn, ms) => setTimeout(fn, ms >= 30000 ? ms : Math.min(ms, 1)),
   }));
   async function request(operation, index) {
     operations.push(index == null ? operation : `${operation} ${index}`);
     const id = String(++serial);
     const msg = await new Promise(resolve => {
       pending.set(id, resolve);
-      listener({ source: window, origin: window.location.origin, data: { source: 'BOOKS_DOWNLOADER_READER_REQUEST', id, operation, index } });
+      listener({ source: reader.window, origin: reader.window.location.origin, data: { source: 'BOOKS_DOWNLOADER_READER_REQUEST', id, operation, index } });
     });
     if (msg.ok) return msg.result;
     const error = new Error(msg.error); error.name = 'ReaderNavigationError'; throw error;
   }
-  return { url, request, operations };
+  return { url: reader.url, request, operations, rendition: reader.rendition };
 }
 
-test('extension: whole-book download of a signed book with a blank end seeds the reader and ends at the verified last page', async () => {
-  const { api, downloads, logs } = load('extension/content.js', () => ({ status: 200, body: png }));
-  const reader = readerBridge(5);
-  api.addUrl(reader.url(3));
-  api.setReaderRequest(reader.request);
-  await api.downloadWholeBook('Book', '');
-  assert.equal(downloads.length, 1, JSON.stringify(logs));
-  assert.equal((await PDFLib.PDFDocument.load(downloads[0].bytes)).getPageCount(), 5);
-  assert.ok(!reader.operations.includes('page 6'));
-});
+// Opens `file` on a fresh fakeReader. The extension reaches extension/reader-bridge.js through postMessage.
+// The userscript installs its own bridge on the page window it receives as unsafeWindow: here a different
+// object from its `window`, and neither has postMessage, as in a Tampermonkey @grant sandbox.
+const readerOps = api => Array.from(api.diagnosticLines).map(line => line.match(/\[READER_REQUEST\] (.+)$/)?.[1]).filter(Boolean);
+function openReader(file, respond, pages, name, signed) {
+  if (file === 'extension/content.js') {
+    const loaded = load(file, respond);
+    const reader = readerBridge(pages, name, signed);
+    loaded.api.setReaderRequest(reader.request);
+    return { ...loaded, url: reader.url, rendition: reader.rendition, request: reader.request, operations: () => reader.operations };
+  }
+  const reader = fakeReader(pages, name, signed);
+  const loaded = load(file, respond, { unsafeWindow: reader.window });
+  assert.notEqual(loaded.window, reader.window);
+  assert.equal(loaded.window.postMessage ?? reader.window.postMessage, undefined);
+  return { ...loaded, url: reader.url, rendition: reader.rendition, request: loaded.api.readerRequest, operations: () => readerOps(loaded.api) };
+}
 
-test('extension: manual range on a fresh signed reader seeds the page mapping first', async () => {
-  const { api, downloads, logs } = load('extension/content.js', () => ({ status: 200, body: png }));
-  const reader = readerBridge(5);
-  api.addUrl(reader.url(4));
-  api.setReaderRequest(reader.request);
-  await api.downloadManualChapters([{ name: 'A', start: 1, end: 2 }]);
-  assert.equal(downloads.length, 1, JSON.stringify(logs));
-  assert.equal((await PDFLib.PDFDocument.load(downloads[0].bytes)).getPageCount(), 2);
-});
+const both = ['extension/content.js', 'books_capture.user.js'];
+
+for (const file of both) {
+  test(`${file}: whole-book download of a signed book with a blank end seeds the reader and ends at the verified last page`, async () => {
+    const { api, downloads, logs, url, operations, requests } = openReader(file, () => ({ status: 200, body: png }), 5);
+    api.addUrl(url(3));
+    await api.downloadWholeBook('Book', '');
+    assert.equal(downloads.length, 1, JSON.stringify(logs));
+    assert.equal(downloads[0].filename, 'Book.pdf');
+    assert.equal((await PDFLib.PDFDocument.load(downloads[0].bytes)).getPageCount(), 5);
+    assert.deepEqual(operations().slice(0, 4), ['info', 'lastPage', 'toc', 'chapter 0']);
+    assert.ok(!operations().includes('page 6'));
+    assert.deepEqual(requests, [1, 2, 3, 4, 5].map(url));
+  });
+
+  test(`${file}: whole-book download of a signed book refuses an end page past the verified last page`, async () => {
+    const { api, downloads, url, requests } = openReader(file, () => ({ status: 200, body: png }), 5);
+    api.addUrl(url(3));
+    await assert.rejects(api.downloadWholeBook('Book', '6'), /結束頁超過書末（第 5 頁）/);
+    assert.deepEqual([downloads.length, requests.length], [0, 0]);
+    await api.downloadWholeBook('Book', '2');
+    assert.equal((await PDFLib.PDFDocument.load(downloads[0].bytes)).getPageCount(), 2);
+  });
+
+  test(`${file}: manual range on a fresh signed reader seeds the page mapping first`, async () => {
+    const { api, downloads, logs, url } = openReader(file, () => ({ status: 200, body: png }), 5);
+    api.addUrl(url(4));
+    await api.downloadManualChapters([{ name: 'A', start: 1, end: 2 }]);
+    assert.equal(downloads.length, 1, JSON.stringify(logs));
+    assert.equal((await PDFLib.PDFDocument.load(downloads[0].bytes)).getPageCount(), 2);
+  });
+
+  test(`${file}: a failed reader navigation stops its job, and the next job starts over with info`, async () => {
+    const { api, downloads, logs, url, rendition, request } = openReader(file, () => ({ status: 200, body: png }), 5);
+    api.addUrl(url(3));
+    const display = rendition.display;
+    rendition.display = async () => { throw new Error('display failed'); };
+    await assert.rejects(api.downloadWholeBook('Book', ''), { name: 'ReaderNavigationError', message: /display failed/ });
+    rendition.display = display;
+    // Within the failed job the bridge refuses further navigation; a new job's `info` clears that state.
+    await assert.rejects(request('lastPage'), /前次閱讀器定位未完成/);
+    await api.downloadManualChapters([{ name: 'A', start: 1, end: 1 }]);
+    assert.equal(downloads.length, 1, JSON.stringify(logs));
+  });
+}
 
 for (const file of ['extension/content.js', 'books_capture.user.js']) test(`${file}: a failed signed page is re-captured from the reader before retrying`, async () => {
   const stale = `${base}i-002.jpg?checksum=book&DownloadToken=stale`;
@@ -151,8 +203,8 @@ for (const file of ['extension/content.js', 'books_capture.user.js']) test(`${fi
   assert.equal(downloads.length, 1);
 });
 
-test('extension: a fixed-end chapter stops at its first missing page and later chapters still run', async () => {
-  const { api, requests, downloads, logs } = load('extension/content.js', url => ({ status: /i-0*2\.jpg/.test(url) ? 404 : 200, body: png }));
+for (const file of both) test(`${file}: a fixed-end chapter stops at its first missing page and later chapters still run`, async () => {
+  const { api, requests, downloads, logs } = load(file, url => ({ status: /i-0*2\.jpg/.test(url) ? 404 : 200, body: png }));
   api.addUrl(`${base}i-001.jpg`);
   await api.downloadChapters([{ name: 'first', start: 1, end: 5 }, { name: 'second', start: 6, end: 6 }]);
   assert.ok(!requests.some(url => /i-0*[345]\.jpg/.test(url)), requests.join('\n'));
@@ -160,8 +212,8 @@ test('extension: a fixed-end chapter stops at its first missing page and later c
   assert.deepEqual(downloads.map(d => d.filename), ['second.pdf']);
 });
 
-test('extension: two adjacent TOC entries starting on the same page do not cancel the batch', async () => {
-  const { api } = load('extension/content.js', () => ({ status: 200, body: png }));
+for (const file of both) test(`${file}: two adjacent TOC entries starting on the same page do not cancel the batch`, async () => {
+  const { api } = load(file, () => ({ status: 200, body: png }));
   api.setToc(['序', '目錄', '第一章'], [0, 1, 2]);
   const starts = [3, 3, 5];
   api.setReaderRequest(async (operation, index) => {
@@ -175,8 +227,8 @@ test('extension: two adjacent TOC entries starting on the same page do not cance
   assert.equal(JSON.stringify(chapters.map(c => [c.start, c.end])), "[[3,3],[3,4],[5,9]]");
 });
 
-test('extension: TOC entries in reverse page order are still rejected', async () => {
-  const { api } = load('extension/content.js', () => ({ status: 200, body: png }));
+for (const file of both) test(`${file}: TOC entries in reverse page order are still rejected`, async () => {
+  const { api } = load(file, () => ({ status: 200, body: png }));
   api.setToc(['後', '前'], [0]);
   const starts = [6, 2];
   api.setReaderRequest(async (operation, index) => {
@@ -186,6 +238,62 @@ test('extension: TOC entries in reverse page order are still rejected', async ()
     return { section: 9, images: [{ page: 9, url: `${base}i-009.jpg` }] };
   });
   await assert.rejects(api.downloadSelectedToc(null, true), /章節頁碼範圍無效/);
+});
+
+for (const file of both) test(`${file}: an unsigned whole book whose end cannot be verified never saves a PDF cut short by transient errors`, async () => {
+  const { api, downloads, logs } = load(file, url => {
+    const page = Number(url.match(/i-(\d+)\.jpg/)?.[1]);
+    return { status: page === 5 || page === 6 ? 503 : page <= 10 ? 200 : 404, body: png };
+  });
+  api.addUrl(`${base}i-001.jpg`);
+  api.setReaderRequest(async operation => {
+    if (operation === 'info') return { mode: 'fixed', sections: [] };
+    const error = new Error('閱讀器引擎定位逾時'); error.name = 'ReaderNavigationError'; throw error;
+  });
+  api.start();
+  await api.downloadWholeBook('Book', '');
+  assert.equal(downloads.length, 0, JSON.stringify(logs));
+  assert.ok(logs.some(log => /Book：第 5 頁：HTTP 503，無法確認書末，未產生 PDF/.test(log.text)), JSON.stringify(logs));
+  assert.ok(!logs.some(log => log.cls === 'bk-ok'));
+});
+
+for (const file of both) test(`${file}: an unsigned whole book whose end cannot be verified still ends at trailing 404 pages`, async () => {
+  const { api, downloads, logs } = load(file, url => ({ status: Number(url.match(/i-(\d+)\.jpg/)?.[1]) <= 10 ? 200 : 404, body: png }));
+  api.addUrl(`${base}i-001.jpg`);
+  api.setReaderRequest(async operation => {
+    if (operation === 'info') return { mode: 'fixed', sections: [] };
+    const error = new Error('閱讀器引擎定位逾時'); error.name = 'ReaderNavigationError'; throw error;
+  });
+  api.start();
+  await api.downloadWholeBook('Book', '');
+  assert.equal(downloads.length, 1, JSON.stringify(logs));
+  assert.equal((await PDFLib.PDFDocument.load(downloads[0].bytes)).getPageCount(), 10);
+});
+
+test('extension: text-book TOC whose indices skip an entry is rejected like the fixed-layout check', async () => {
+  const { api, messages } = load('extension/content.js', () => ({ status: 200 }));
+  api.setToc(['一', '二', '三'], [1]);
+  const operations = [];
+  api.setReaderRequest(async (operation, index) => {
+    operations.push(operation);
+    if (operation === 'info') return { mode: 'reflowable', sections: [0, 1, 2, 3, 4, 5, 6, 7, 8] };
+    if (operation === 'toc') return [{ index: 0, section: 0, target: 's0.xhtml' }, { index: 2, section: 5, target: 's5.xhtml' }, { index: 3, section: 7, target: 's7.xhtml' }];
+    throw new Error(operation);
+  });
+  await assert.rejects(api.downloadSelectedToc(null), /閱讀器目錄與下載選單不一致，請重新載入章節選單/);
+  await assert.rejects(api.downloadSelectedToc(null, true), /閱讀器目錄與下載選單不一致，請重新載入章節選單/);
+  assert.deepEqual(operations, ['info', 'toc', 'info', 'toc']);
+  assert.equal(messages.filter(msg => /^REFLOW_/.test(msg.type)).length, 0);
+});
+
+for (const file of ['extension/content.js', 'books_capture.user.js']) test(`${file}: sanitizeName also removes characters Chromium rejects in download file names`, () => {
+  const { api } = load(file, () => ({ status: 404 }));
+  const cases = [['~序章~', '序章'], ['第一​章', '第一章'], ['A­B', 'AB'], ['X‮FDP.exe', 'XFDP.exe'],
+    ['C1\u0085\u009fx', 'C1x'], ['﻿BOM', 'BOM'], ['a‍b', 'ab'], ['n﷐￿c', 'nc'],
+    ['​‍~', 'chapter'], ['~ . ~', 'chapter']];
+  for (const [input, expected] of cases) assert.equal(api.sanitizeName(input), expected, JSON.stringify(input));
+  // A zero-width joiner sequence falls apart into its pieces, which is accepted.
+  assert.equal(api.sanitizeName('家\u{1F468}‍\u{1F469}'), '家\u{1F468}\u{1F469}');
 });
 
 test('extension: reader request timeouts outlast the bridge worst case for each operation', async () => {
@@ -213,6 +321,7 @@ test('extension: identical section fonts are sent once per text PDF', async () =
 });
 
 for (const file of ['extension/content.js', 'books_capture.user.js']) {
+  if (file === 'books_capture.user.js') continue; // @noframes: see the frame test further down
   test(`${file}: frames send captured URLs only to the reader origin`, () => {
     const posted = [];
     const { api } = load(file, () => ({ status: 404 }), { topWindow: { postMessage: (data, origin) => posted.push(origin) } });
@@ -234,9 +343,7 @@ for (const file of ['extension/content.js', 'books_capture.user.js']) test(`${fi
   const { api, downloads } = load(file, () => ({ status: 200, body: png }));
   api.addUrl(`${base}i-001.jpg`);
   api.setReaderRequest(async operation => { if (operation === 'info') return { mode: 'fixed', sections: [] }; throw new Error(operation); });
-  // The userscript's whole-book button calls downloadChapters([{ name: title, start: 1, end }], title, '') directly.
-  if (api.downloadWholeBook) await api.downloadWholeBook('A/B:C*?', '1');
-  else await api.downloadChapters([{ name: 'A/B:C*?', start: 1, end: 1 }], 'A/B:C*?', '');
+  await api.downloadWholeBook('A/B:C*?', '1');
   await api.downloadManualChapters([{ name: '../x|y', start: 1, end: 1 }, { name: 'NUL', start: 1, end: 1 }]);
   await api.downloadChapters([{ name: '第一部/第一章：開始?', start: 1, end: 1 }]);
   assert.deepEqual(downloads.map(d => d.filename), ['ABC.pdf', 'xy.pdf', '_NUL.pdf', '第一部/第一章：開始.pdf']);
@@ -271,7 +378,20 @@ function receiverTest(file) {
   });
 }
 receiverTest('extension/content.js');
-receiverTest('books_capture.user.js');
+
+// The userscript is @noframes: the reader's page iframes are same-origin, so the top frame reads them directly.
+test('books_capture.user.js: inside a frame the script installs nothing and posts nothing', () => {
+  const posted = [];
+  const { window } = load('books_capture.user.js', () => ({ status: 404 }), { topWindow: { postMessage: (data, origin) => posted.push(origin) } });
+  assert.equal(window.test, undefined);
+  assert.deepEqual(posted, []);
+});
+
+test('books_capture.user.js: the top frame ignores captured-URL messages (no frame channel any more)', () => {
+  const { api, emit } = load('books_capture.user.js', () => ({ status: 404 }));
+  emit({ origin: 'https://viewer-ebook.books.com.tw', source: {}, data: { __bk: 'url', url: `${base}i-005.jpg` } });
+  assert.equal(api.captured.size, 0);
+});
 
 for (const file of ['books_capture.user.js', 'extension/content.js']) {
   test(`${file}: preserve captured padding and signed query`, () => {
@@ -302,7 +422,7 @@ for (const file of ['books_capture.user.js', 'extension/content.js']) {
   test(`${file}: PNG served as jpg becomes a real one-page PDF`, async () => {
     const { api, downloads, logs } = load(file, () => ({ status: 200, body: png }));
     api.addUrl(`${base}i-0001.jpg?DownloadToken=current`);
-    await api.downloadChapters([{ name: 'TOEIC TEST 02', start: 2, end: 2 }]);
+    await api.downloadChapters([{ name: '第二章', start: 2, end: 2 }]);
     assert.equal(downloads.length, 1, JSON.stringify(logs));
     const pdf = await PDFLib.PDFDocument.load(downloads[0].bytes);
     assert.equal(pdf.getPageCount(), 1);
@@ -312,7 +432,7 @@ for (const file of ['books_capture.user.js', 'extension/content.js']) {
   test(`${file}: errors include HTTP status and page without a token`, async () => {
     const { api, downloads, logs } = load(file, () => ({ status: 403 }));
     api.addUrl(`${base}i-001.jpg?DownloadToken=secret`);
-    await api.downloadChapters([{ name: 'TOEIC TEST 02', start: 2, end: 2 }]);
+    await api.downloadChapters([{ name: '第二章', start: 2, end: 2 }]);
     assert.equal(downloads.length, 0);
     assert.ok(logs.some(log => /第 2 頁：HTTP 403/.test(log.text)));
     assert.ok(logs.every(log => !log.text.includes('secret')));
@@ -386,6 +506,20 @@ for (const file of ['books_capture.user.js', 'extension/content.js']) {
     assert.equal((await PDFLib.PDFDocument.load(downloads[0].bytes)).getPageCount(), 1);
   });
 
+  test(`${file}: the product still waits 500 ms before retrying a page (tests shorten only that wait)`, async () => {
+    let attempts = 0;
+    const delays = [];
+    const { api, downloads } = load(file, () => ({ status: ++attempts === 1 ? 503 : 200, body: png }), {
+      setTimeout: (fn, ms, ...args) => { delays.push(ms); return fastRetry(fn, ms, ...args); } });
+    const signed = `${base}i-001.jpg?checksum=book&DownloadToken=one`;
+    api.addUrl(signed);
+    api.setReaderRequest(async () => ({ section: 1, images: [{ page: 1, url: signed }] }));
+    await api.downloadChapters([{ name: 'test', start: 1, end: 1 }]);
+    assert.equal(downloads.length, 1);
+    assert.equal(attempts, 2);
+    assert.equal(delays.filter(ms => ms === RETRY_WAIT_MS).length, 1, JSON.stringify(delays));
+  });
+
   test(`${file}: missing page prevents incomplete chapter PDF`, async () => {
     const { api, downloads, logs } = load(file, url => ({ status: url.includes('i-001.jpg') ? 200 : 400, body: png }));
     api.addUrl(`${base}i-001.jpg?checksum=book&DownloadToken=one`);
@@ -412,6 +546,43 @@ for (const file of ['books_capture.user.js', 'extension/content.js']) {
     api.addUrl(`${base}i-001.jpg`);
     await api.downloadChapters([{ name: 'book', start: 1, end: NaN }], 'book', '');
     assert.equal((await PDFLib.PDFDocument.load(downloads[0].bytes)).getPageCount(), 4);
+  });
+
+  // 503, 429 and a network failure or timeout (status 0) never mean "no such page".
+  for (const status of [503, 429, 0]) test(`${file}: open-ended download stops without saving when trailing pages fail with status ${status}`, async () => {
+    const { api, downloads, logs, requests } = load(file, url => {
+      const page = Number(url.match(/i-(\d+)\.jpg/)?.[1]);
+      return { status: page === 5 || page === 6 ? status : page <= 10 ? 200 : 404, body: png };
+    });
+    api.addUrl(`${base}i-001.jpg`);
+    await api.downloadChapters([{ name: 'book', start: 1, end: NaN }], 'book', '');
+    assert.equal(downloads.length, 0, JSON.stringify(logs));
+    assert.ok(logs.some(log => /book：第 5 頁：[^，]+，無法確認書末，未產生 PDF。可能是暫時錯誤，請稍後重試，或填入結束頁/.test(log.text)), JSON.stringify(logs));
+    assert.ok(!requests.some(url => /i-0*6\.jpg/.test(url)), 'stops at the first page that is not a 404');
+  });
+
+  test(`${file}: a 404 followed by a transient failure is not treated as the end of the book`, async () => {
+    const { api, downloads, logs } = load(file, url => {
+      const page = Number(url.match(/i-(\d+)\.jpg/)?.[1]);
+      return { status: page === 5 ? 404 : page === 6 ? 503 : page <= 10 ? 200 : 404, body: png };
+    });
+    api.addUrl(`${base}i-001.jpg`);
+    await api.downloadChapters([{ name: 'book', start: 1, end: NaN }], 'book', '');
+    assert.equal(downloads.length, 0);
+    assert.ok(logs.some(log => /第 6 頁：HTTP 503，無法確認書末/.test(log.text)), JSON.stringify(logs));
+  });
+
+  test(`${file}: a page is the end of the book only when every candidate URL returns 404`, async () => {
+    const { api, downloads, logs } = load(file, url => {
+      const page = Number(url.match(/i-(\d+)\.jpg/)?.[1]);
+      if (page <= 4) return { status: 200, body: png };
+      return { status: url.includes('DownloadToken=api') ? 500 : 404 };
+    });
+    api.addUrl(`${base}i-001.jpg`);
+    api.setApi(base.replace(/\/item\/$/, ''), 'api');
+    await api.downloadChapters([{ name: 'book', start: 1, end: NaN }], 'book', '');
+    assert.equal(downloads.length, 0);
+    assert.ok(logs.some(log => /第 5 頁：HTTP 500，無法確認書末/.test(log.text)), JSON.stringify(logs));
   });
 
   test(`${file}: reader navigation failure stops the batch before later chapters`, async () => {
@@ -496,18 +667,238 @@ for (const file of ['books_capture.user.js', 'extension/content.js']) {
   });
 }
 
-test('books_capture.user.js: when GM_download fails, a sanitized TOC path still falls back to one flat file name', async () => {
-  const saved = [];
-  const document = { documentElement: {}, getElementById: () => ({ innerHTML: '' }),
-    createElement: () => ({ click() { saved.push(this.download); } }) };
-  const { api } = load('books_capture.user.js', () => ({ status: 200, body: png }), {
-    document, Blob, setTimeout: (fn, ms) => setTimeout(fn, Math.min(ms, 1)),
-    GM_download: options => options.onerror(),
+// Saves one 1-page chapter through the userscript's real downloadPdf. `gm(options, events)` plays Tampermonkey's
+// GM_download; `events` records blob URL creation/revocation and <a download> clicks in order.
+function saveJob(gm, { delays = { 60000: 1 } } = {}) {
+  const events = [], clicks = [];
+  class TestURL extends URL {
+    static createObjectURL() { events.push('create'); return 'blob:https://viewer-ebook.books.com.tw/pdf'; }
+    static revokeObjectURL() { events.push('revoke'); }
+  }
+  const document = { documentElement: { appendChild() {} }, getElementById: () => ({ innerHTML: '' }),
+    createElement: () => ({ style: {}, click() { clicks.push(this.download); events.push('anchor'); }, remove() {} }) };
+  const loaded = load('books_capture.user.js', () => ({ status: 200, body: png }), {
+    document, Blob, URL: TestURL, GM_download: options => gm(options, events),
+    setTimeout: (fn, ms, ...args) => fastRetry(fn, delays[ms] ?? ms, ...args),
   });
-  api.useRealDownloadPdf();
-  api.addUrl(`${base}i-001.jpg`);
-  await api.downloadChapters([{ name: '第一部/第?一章', start: 1, end: 1 }]);
-  assert.deepEqual(saved, ['第一部_第一章.pdf']);
+  loaded.api.useRealDownloadPdf();
+  loaded.api.addUrl(`${base}i-001.jpg`);
+  return { ...loaded, events, clicks };
+}
+const until = async check => { for (let i = 0; i < 200 && !check(); i++) await new Promise(r => setTimeout(r, 2)); assert.ok(check()); };
+
+test('books_capture.user.js: success is reported only after GM_download finishes, and the blob URL lives until then', async () => {
+  let pending;
+  const job = saveJob(options => { pending = options; });
+  const run = job.api.downloadChapters([{ name: '第一部/第一章', start: 1, end: 1 }]);
+  await until(() => pending);
+  assert.equal(pending.name, '第一部/第一章.pdf');
+  assert.ok(!job.logs.some(log => /已儲存|已產生|完成/.test(log.text)), JSON.stringify(job.logs));
+  assert.deepEqual(job.events, ['create']);
+  pending.onload();
+  await run;
+  assert.deepEqual(job.events, ['create', 'revoke']);
+  assert.deepEqual(job.clicks, []);
+  assert.ok(job.logs.some(log => log.text === '第一章：已儲存 PDF（1 頁）' && log.cls === 'bk-ok'), JSON.stringify(job.logs));
+  assert.ok(job.logs.some(log => log.text === '完成：1/1 個 PDF'));
+});
+
+test('books_capture.user.js: when GM_download fails, the <a download> fallback says the save cannot be confirmed', async () => {
+  const job = saveJob(options => options.onerror({ error: 'not_whitelisted' }));
+  await job.api.downloadChapters([{ name: '第一部/第?一章', start: 1, end: 1 }]);
+  // A sanitized TOC path falls back to one flat file name.
+  assert.deepEqual(job.clicks, ['第一部_第一章.pdf']);
+  assert.ok(job.logs.some(log => /一章：已產生 PDF（1 頁），但 Tampermonkey 未確認存檔，已改用瀏覽器下載連結；無法確認是否存檔成功/.test(log.text) && log.cls !== 'bk-ok'), JSON.stringify(job.logs));
+  assert.ok(job.logs.some(log => log.text === '完成：1/1 個 PDF（其中 1 個無法確認是否存檔成功）'));
+  assert.match(job.api.diagnosticLines.join('\n'), /\[PDF_DOWNLOAD_FALLBACK\] GM_download 失敗：not_whitelisted/);
+  // The blob URL is revoked only after the click, once the browser had time to start the download.
+  await until(() => job.events.includes('revoke'));
+  assert.deepEqual(job.events, ['create', 'anchor', 'revoke']);
+});
+
+// Tampermonkey's own ontimeout ends that download: fall back like onerror, without the "may be two files" note.
+test('books_capture.user.js: when GM_download reports a timeout, each chapter falls back to <a download> as unconfirmed', async () => {
+  const job = saveJob(options => options.ontimeout());
+  await job.api.downloadChapters([{ name: 'first', start: 1, end: 1 }, { name: 'second', start: 1, end: 1 }]);
+  assert.deepEqual(job.clicks, ['first.pdf', 'second.pdf']);
+  assert.ok(!job.logs.some(log => log.cls === 'bk-ok' || /失敗/.test(log.text)), JSON.stringify(job.logs));
+  assert.ok(job.logs.some(log => log.text === '完成：2/2 個 PDF（其中 2 個無法確認是否存檔成功）'), JSON.stringify(job.logs));
+  assert.match(job.api.diagnosticLines.join('\n'), /\[PDF_DOWNLOAD_FALLBACK\] Tampermonkey 回報下載逾時/);
+});
+
+// The product waits 8 s before the permission hint and 120 s before falling back; tests shorten only those waits.
+const PERMISSION_HINT = /Tampermonkey 尚未回應存檔要求：它可能開了一個「Browser API Downloads」授權分頁，請切過去按 Ok；按下後下載會繼續/;
+const fastSave = { 8000: 1, 120000: 40, 60000: 1 };
+
+test('books_capture.user.js: silent GM_download shows the permission hint once and keeps the blob URL, then a late OK saves', async () => {
+  const pending = [], handles = [];
+  const job = saveJob(options => { pending.push(options); const handle = { abort() { handles.push('abort'); } }; return handle; },
+    { delays: { 8000: 1, 120000: 60000, 60000: 1 } });
+  const run = job.api.downloadChapters([{ name: 'first', start: 1, end: 1 }, { name: 'second', start: 1, end: 1 }]);
+  await until(() => job.logs.some(log => PERMISSION_HINT.test(log.text)));
+  assert.deepEqual(job.events, ['create'], 'the blob URL is not revoked while waiting for permission');
+  assert.equal(pending.length, 1);
+  pending[0].onload();
+  await until(() => pending.length === 2);
+  // The second file keeps waiting for its own answer without a second hint.
+  await new Promise(r => setTimeout(r, 20));
+  pending[1].onload();
+  await run;
+  assert.equal(job.logs.filter(log => PERMISSION_HINT.test(log.text)).length, 1, JSON.stringify(job.logs));
+  assert.deepEqual(job.events, ['create', 'revoke', 'create', 'revoke']);
+  assert.deepEqual(job.clicks, []);
+  assert.deepEqual(handles, []);
+  assert.ok(job.logs.some(log => log.text === 'first：已儲存 PDF（1 頁）' && log.cls === 'bk-ok'), JSON.stringify(job.logs));
+  assert.ok(job.logs.some(log => log.text === '完成：2/2 個 PDF'), JSON.stringify(job.logs));
+});
+
+test('books_capture.user.js: when GM_download never answers, the save is cancelled and falls back once, and later files skip the wait', async () => {
+  const pending = [], aborted = [];
+  const job = saveJob(options => { pending.push(options); return { abort() { aborted.push(options.name); } }; }, { delays: fastSave });
+  const started = Date.now();
+  await job.api.downloadChapters([1, 2, 3].map(n => ({ name: `ch${n}`, start: 1, end: 1 })));
+  assert.ok(Date.now() - started < 2000);
+  assert.equal(pending.length, 1, 'only the first file waits on GM_download');
+  assert.deepEqual(aborted, ['ch1.pdf'], 'the original GM_download is cancelled before falling back');
+  assert.deepEqual(job.clicks, ['ch1.pdf', 'ch2.pdf', 'ch3.pdf']);
+  assert.equal(job.logs.filter(log => PERMISSION_HINT.test(log.text)).length, 1, JSON.stringify(job.logs));
+  assert.ok(job.logs.some(log => /ch1：已產生 PDF（1 頁），但 Tampermonkey 未確認存檔，已改用瀏覽器下載連結；無法確認是否存檔成功/.test(log.text)));
+  assert.ok(job.logs.some(log => log.text === '完成：3/3 個 PDF（其中 3 個無法確認是否存檔成功）'), JSON.stringify(job.logs));
+  assert.ok(!job.logs.some(log => log.cls === 'bk-ok' || /失敗/.test(log.text)), JSON.stringify(job.logs));
+  const diagnostics = job.api.diagnosticLines.join('\n');
+  assert.match(diagnostics, /\[PDF_DOWNLOAD_FALLBACK\] Tampermonkey 120 秒內未回報結果（可能仍在等待授權），已嘗試取消原本的下載/);
+  assert.match(diagnostics, /\[PDF_DOWNLOAD_FALLBACK\] 本次工作先前的 GM_download 未回應/);
+  // The blob URL is revoked only after its <a download> click.
+  await until(() => job.events.filter(e => e === 'revoke').length === 3);
+  assert.deepEqual(job.events, ['create', 'anchor', 'create', 'anchor', 'create', 'anchor', 'revoke', 'revoke', 'revoke']);
+  // Tampermonkey finishing the cancelled download anyway is reported as a likely duplicate, not as a second success.
+  pending[0].onload();
+  assert.ok(job.logs.some(log => /ch1：Tampermonkey 在改用瀏覽器下載連結之後才完成原本的下載，下載資料夾可能有兩份相同的 PDF/.test(log.text)), JSON.stringify(job.logs));
+  assert.equal(job.logs.filter(log => log.cls === 'bk-ok').length, 0);
+});
+
+test('books_capture.user.js: stop while waiting for GM_download ends the job at once without reporting a save', async () => {
+  const pending = [], aborted = [];
+  const job = saveJob(options => { pending.push(options); return { abort() { aborted.push(options.name); } }; },
+    { delays: { 8000: 1, 120000: 60000, 60000: 1 } });
+  job.api.start();
+  const run = job.api.downloadChapters([{ name: 'first', start: 1, end: 1 }, { name: 'second', start: 1, end: 1 }]);
+  await until(() => job.logs.some(log => PERMISSION_HINT.test(log.text)));
+  const stopped = Date.now();
+  job.api.stop();
+  await assert.rejects(run, { name: 'AbortError' });
+  assert.ok(Date.now() - stopped < 500);
+  assert.equal(pending.length, 1, 'the second chapter never starts');
+  assert.deepEqual(aborted, ['first.pdf']);
+  assert.deepEqual(job.events, ['create', 'revoke']);
+  assert.deepEqual(job.clicks, []);
+  assert.ok(!job.logs.some(log => /已儲存|已產生|完成/.test(log.text)), JSON.stringify(job.logs));
+  assert.match(job.api.diagnosticLines.join('\n'), /\[PDF_DOWNLOAD_STOPPED\]/);
+  // A late answer after stop changes nothing except a note to delete the file.
+  pending[0].onload();
+  assert.deepEqual(job.events, ['create', 'revoke']);
+  assert.ok(!job.logs.some(log => log.cls === 'bk-ok'));
+  assert.ok(job.logs.some(log => /first：已停止，但 Tampermonkey 仍完成了下載/.test(log.text)), JSON.stringify(job.logs));
+});
+
+test('books_capture.user.js: stop also works when GM_download returns no abort()', async () => {
+  let pending;
+  const job = saveJob(options => { pending = options; }, { delays: { 8000: 60000, 120000: 60000 } });
+  job.api.start();
+  const run = job.api.downloadChapters([{ name: 'only', start: 1, end: 1 }]);
+  await until(() => pending);
+  job.api.stop();
+  await assert.rejects(run, { name: 'AbortError' });
+  assert.deepEqual(job.events, ['create', 'revoke']);
+  assert.match(job.api.diagnosticLines.join('\n'), /\[PDF_DOWNLOAD_ABORT\] GM_download 未提供 abort\(\)/);
+});
+
+test('books_capture.user.js: a reader call that never answers times out as a navigation error', async () => {
+  const reader = fakeReader(5);
+  reader.rendition.display = () => new Promise(() => {});
+  const delays = [];
+  const { api } = load('books_capture.user.js', () => ({ status: 404 }), { unsafeWindow: reader.window,
+    setTimeout: (fn, ms, ...args) => {
+      delays.push(ms);
+      const timer = setTimeout(fn, ms === 50000 ? 5 : ms, ...args);
+      if (ms >= 30000) timer.unref(); // the bridge's own 30 s engine timeout outlives this test
+      return timer;
+    } });
+  await assert.rejects(api.readerRequest('chapter', 0), { name: 'ReaderNavigationError', message: '閱讀器定位介面逾時，請重新整理後再試' });
+  // The caller waits longer than the bridge's own 44 s worst case.
+  assert.ok(delays.includes(50000), JSON.stringify(delays));
+});
+
+test('books_capture.user.js: stop rejects an outstanding reader call at once and blocks further calls', async () => {
+  const reader = fakeReader(5);
+  reader.rendition.display = () => new Promise(() => {});
+  const { api } = load('books_capture.user.js', () => ({ status: 404 }), { unsafeWindow: reader.window,
+    setTimeout: (fn, ms, ...args) => { const timer = setTimeout(fn, ms, ...args); if (ms >= 30000) timer.unref(); return timer; } });
+  api.start();
+  const pending = api.readerRequest('chapter', 0);
+  const started = Date.now();
+  api.stop();
+  await assert.rejects(pending, { name: 'AbortError' });
+  assert.ok(Date.now() - started < 1000);
+  assert.throws(() => api.readerRequest('info'), { name: 'AbortError' });
+});
+
+test('books_capture.user.js: image requests go only to https streaming-ebook', async () => {
+  const { api, requests } = load('books_capture.user.js', () => ({ status: 200, body: png }));
+  api.addUrl('http://streaming-ebook.books.com.tw/book/item/i-001.jpg?DownloadToken=t');
+  await assert.rejects(api.fetchPageImage(1), /圖片網址不在允許範圍/);
+  api.setApi('https://evil.example/book', 'fresh');
+  await assert.rejects(api.fetchPageImage(2), /圖片網址不在允許範圍/);
+  assert.deepEqual(requests, []);
+});
+
+test('books_capture.user.js: API requests are limited to the two endpoints and a download link on another host is ignored', async () => {
+  const requests = [];
+  let link = 'https://evil.example/book';
+  const { api, window } = load('books_capture.user.js', () => ({ status: 404 }), {
+    GM_xmlhttpRequest(options) {
+      requests.push(new URL(options.url).pathname);
+      if (options.url.startsWith('https://streaming-ebook.books.com.tw/')) return options.onload({ status: 404 });
+      const json = options.url.includes('BookDownLoadURL') ? { download_link: link, download_token: 'api-token' } : { records: [] };
+      options.onload({ status: 200, responseText: JSON.stringify(json) });
+    },
+  });
+  window.location.search = '?book_uni_id=E1_fixedlayout_normal';
+  await assert.rejects(api.gmGet('https://appapi-ebook.books.com.tw/V1.7/CMSAPIApp/Other'), /request failed/);
+  await assert.rejects(api.gmGet('https://evil.example/V1.7/CMSAPIApp/BookInfo'), /request failed/);
+  await api.fetchBookMeta();
+  assert.deepEqual(requests, ['/V1.7/CMSAPIApp/BookInfo', '/V1.7/CMSAPIApp/BookDownLoadURL']);
+  await assert.rejects(api.fetchPageImage(2), /尚未取得圖片網址/);
+  assert.match(api.diagnosticLines.join('\n'), /\[API_LINK_REJECTED\]/);
+  link = 'https://streaming-ebook.books.com.tw/book';
+  await api.fetchBookMeta();
+  await assert.rejects(api.fetchPageImage(2), /HTTP 404/);
+  assert.ok(requests.includes('/book/item/i-002.jpg'), JSON.stringify(requests));
+});
+
+test('books_capture.user.js: the script leaves the page fetch and XMLHttpRequest untouched', () => {
+  const fetch = () => {}, open = function () {};
+  const page = { location: { origin: 'https://viewer-ebook.books.com.tw', search: '' }, fetch, XMLHttpRequest: { prototype: { open } } };
+  page.top = page.self = page;
+  load('books_capture.user.js', () => ({ status: 404 }), { unsafeWindow: page });
+  assert.equal(page.fetch, fetch);
+  assert.equal(page.XMLHttpRequest.prototype.open, open);
+});
+
+test('books_capture.user.js: metadata pins pdf-lib to the bundled bytes and runs only in the reader top frame', () => {
+  const source = fs.readFileSync(path.join(__dirname, '../books_capture.user.js'), 'utf8');
+  const header = source.slice(0, source.indexOf('// ==/UserScript=='));
+  const meta = key => [...header.matchAll(new RegExp(`^// @${key}\\s+(.*)$`, 'gm'))].map(m => m[1].trim());
+  const bundled = crypto.createHash('sha256').update(fs.readFileSync(path.join(__dirname, '../extension/lib/pdf-lib.min.js'))).digest('hex');
+  assert.deepEqual(meta('require'), [`https://unpkg.com/pdf-lib@1.17.1/dist/pdf-lib.min.js#sha256=${bundled}`]);
+  assert.deepEqual(meta('match'), ['https://viewer-ebook.books.com.tw/viewer/epub_v3/*']);
+  assert.deepEqual(meta('connect'), ['streaming-ebook.books.com.tw', 'appapi-ebook.books.com.tw']);
+  assert.deepEqual(meta('run-at'), ['document-idle']);
+  assert.match(header, /^\/\/ @noframes$/m);
+  assert.deepEqual(meta('all-frames'), []);
+  const [version] = meta('version');
+  assert.equal(version, '1.3.0');
+  assert.deepEqual([...source.matchAll(/'版本 ([\d.]+)'/g)].map(m => m[1]), [version, version]);
 });
 
 // Text-EPUB job whose sections export the given fonts strings; confirm answers are scripted.
@@ -607,57 +998,51 @@ const jpg = Buffer.from('ffd8ffc0000b080001000101011100ffd9', 'hex');
 const byMagic = url => ({ status: 200, body: /\.png(?:\?|$)|S__/i.test(url) ? png : jpg });
 const mixNames = ['S__123456789.jpg', '00145.jpg', '001.jpg', '0011.jpg', '0012.png', '00144.PNG', '0013.jpeg'];
 
-test('extension: page_NNNN.jpg book downloads every section in spine order with a blank end', async () => {
-  const { api, downloads, requests, logs } = load('extension/content.js', byMagic);
-  const reader = readerBridge(5, i => `page_${String(i + 1).padStart(4, '0')}.jpg`, false);
-  api.setReaderRequest(reader.request);
-  await api.downloadWholeBook('Book', '');
-  assert.equal(downloads.length, 1, JSON.stringify(logs));
-  assert.equal((await PDFLib.PDFDocument.load(downloads[0].bytes)).getPageCount(), 6);
-  assert.deepEqual(requests, [0, 1, 2, 3, 4, 5].map(reader.url));
-  const diagnostics = api.diagnosticLines.join('\n');
-  assert.match(diagnostics, /\[PAGE_NUMBERING\]/);
-  assert.match(diagnostics, /\[BOOK_END\] 書末第 6 頁，已核對 section 5/);
-  assert.ok(!diagnostics.includes('BOOK_END_UNKNOWN'));
-});
+for (const file of both) {
+  test(`${file}: page_NNNN.jpg book downloads every section in spine order with a blank end`, async () => {
+    const { api, downloads, requests, logs, url } = openReader(file, byMagic, 5, i => `page_${String(i + 1).padStart(4, '0')}.jpg`, false);
+    await api.downloadWholeBook('Book', '');
+    assert.equal(downloads.length, 1, JSON.stringify(logs));
+    assert.equal((await PDFLib.PDFDocument.load(downloads[0].bytes)).getPageCount(), 6);
+    assert.deepEqual(requests, [0, 1, 2, 3, 4, 5].map(url));
+    const diagnostics = api.diagnosticLines.join('\n');
+    assert.match(diagnostics, /\[PAGE_NUMBERING\]/);
+    assert.match(diagnostics, /\[BOOK_END\] 書末第 6 頁，已核對 section 5/);
+    assert.ok(!diagnostics.includes('BOOK_END_UNKNOWN'));
+  });
 
-test('extension: cover.jpg + imgNNNN.jpg book is numbered as one book (cover = page 1) and checks the end page', async () => {
-  const { api, downloads, requests, logs } = load('extension/content.js', byMagic);
-  const reader = readerBridge(4, i => i === 0 ? 'cover.jpg' : `img${String(i).padStart(4, '0')}.jpg`);
-  api.addUrl(reader.url(0)); // the cover seen by the page scan first is page 0 by name; spine numbering replaces it
-  api.setReaderRequest(reader.request);
-  await assert.rejects(api.downloadWholeBook('Book', '6'), /結束頁超過書末（第 5 頁）/);
-  await api.downloadWholeBook('Book', '3');
-  assert.equal(downloads.length, 1, JSON.stringify(logs));
-  assert.equal((await PDFLib.PDFDocument.load(downloads[0].bytes)).getPageCount(), 3);
-  assert.deepEqual(requests, [0, 1, 2].map(reader.url));
-  assert.ok(!reader.operations.includes('page 0'));
-});
+  test(`${file}: cover.jpg + imgNNNN.jpg book is numbered as one book (cover = page 1) and checks the end page`, async () => {
+    const { api, downloads, requests, logs, url, operations } = openReader(file, byMagic, 4, i => i === 0 ? 'cover.jpg' : `img${String(i).padStart(4, '0')}.jpg`);
+    api.addUrl(url(0)); // the cover seen by the page scan first is page 0 by name; spine numbering replaces it
+    await assert.rejects(api.downloadWholeBook('Book', '6'), /結束頁超過書末（第 5 頁）/);
+    await api.downloadWholeBook('Book', '3');
+    assert.equal(downloads.length, 1, JSON.stringify(logs));
+    assert.equal((await PDFLib.PDFDocument.load(downloads[0].bytes)).getPageCount(), 3);
+    assert.deepEqual(requests, [0, 1, 2].map(url));
+    assert.ok(!operations().includes('page 0'));
+  });
 
-test('extension: unordered jpg/png book verifies TOC ranges and downloads each section with its own signed URL', async () => {
-  const { api, downloads, requests, logs } = load('extension/content.js', byMagic);
-  const reader = readerBridge(6, i => mixNames[i]);
-  api.setReaderRequest(reader.request);
-  api.setToc(['封面', '第一章'], [0, 1]);
-  const chapters = await api.downloadSelectedToc(null, true);
-  assert.equal(JSON.stringify(chapters.map(c => [c.start, c.end])), '[[1,2],[3,7]]');
-  // The book end (and with it the numbering rule) is confirmed before any TOC target.
-  assert.deepEqual(reader.operations.slice(0, 3), ['info', 'toc', 'lastPage']);
-  await api.downloadSelectedToc();
-  assert.equal(downloads.length, 2, JSON.stringify(logs));
-  assert.deepEqual(await Promise.all(downloads.map(async d => (await PDFLib.PDFDocument.load(d.bytes)).getPageCount())), [2, 5]);
-  assert.deepEqual(requests, [0, 1, 2, 3, 4, 5, 6].map(reader.url));
-});
+  test(`${file}: unordered jpg/png book verifies TOC ranges and downloads each section with its own signed URL`, async () => {
+    const { api, downloads, requests, logs, url, operations } = openReader(file, byMagic, 6, i => mixNames[i]);
+    api.setToc(['封面', '第一章'], [0, 1]);
+    const chapters = await api.downloadSelectedToc(null, true);
+    assert.equal(JSON.stringify(chapters.map(c => [c.start, c.end])), '[[1,2],[3,7]]');
+    // The book end (and with it the numbering rule) is confirmed before any TOC target.
+    assert.deepEqual(operations().slice(0, 3), ['info', 'toc', 'lastPage']);
+    await api.downloadSelectedToc();
+    assert.equal(downloads.length, 2, JSON.stringify(logs));
+    assert.deepEqual(await Promise.all(downloads.map(async d => (await PDFLib.PDFDocument.load(d.bytes)).getPageCount())), [2, 5]);
+    assert.deepEqual(requests, [0, 1, 2, 3, 4, 5, 6].map(url));
+  });
 
-test('extension: an i-N.jpg book keeps its file-name pages and never switches numbering', async () => {
-  const { api, downloads, requests } = load('extension/content.js', () => ({ status: 200, body: png }));
-  const reader = readerBridge(5);
-  api.setReaderRequest(reader.request);
-  await api.downloadWholeBook('Book', '');
-  assert.equal((await PDFLib.PDFDocument.load(downloads[0].bytes)).getPageCount(), 5);
-  assert.deepEqual(requests, [1, 2, 3, 4, 5].map(reader.url));
-  assert.ok(!api.diagnosticLines.join('\n').includes('PAGE_NUMBERING'));
-});
+  test(`${file}: an i-N.jpg book keeps its file-name pages and never switches numbering`, async () => {
+    const { api, downloads, requests, url } = openReader(file, () => ({ status: 200, body: png }), 5);
+    await api.downloadWholeBook('Book', '');
+    assert.equal((await PDFLib.PDFDocument.load(downloads[0].bytes)).getPageCount(), 5);
+    assert.deepEqual(requests, [1, 2, 3, 4, 5].map(url));
+    assert.ok(!api.diagnosticLines.join('\n').includes('PAGE_NUMBERING'));
+  });
+}
 
 for (const file of ['extension/content.js', 'books_capture.user.js']) {
   test(`${file}: spine-numbered TOC chapters use the reader's per-section URLs`, async () => {

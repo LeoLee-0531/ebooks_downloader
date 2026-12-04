@@ -209,7 +209,7 @@ test('print page puts only an allow-listed vertical writing mode on the document
 });
 
 test('a 直排 book whose cover section is horizontal still prints on a vertical root, with the cover in the root mode', async () => {
-  // Measured: E050285211 whole book took the cover's horizontal mode, and each vertical section printed as one clipped page.
+  // Measured: 直排 A whole book took the cover's horizontal mode, and each vertical section printed as one clipped page.
   const { documentElement, root } = await render({ sections: [
     { section: 0, html: '封面', writingMode: 'horizontal-tb' },
     { section: 2, html: '直排的本文比封面長得多', writingMode: 'vertical-rl' },
@@ -227,7 +227,7 @@ test('a 直排 book whose cover section is horizontal still prints on a vertical
 });
 
 test('a section left empty by TOC anchor cropping is not printed as a blank page, and its fonts still apply', async () => {
-  // Measured: E050285211 TOC entry 2 is section 2 plus section 3 up to an anchor at its top: page 2 was blank.
+  // Measured: 直排 A TOC entry 2 is section 2 plus section 3 up to an anchor at its top: page 2 was blank.
   const face = '@font-face { font-family: "F"; src: url("data:font/woff2;base64,QQ==") format("woff2"); }';
   const { root, head, messages } = await render({ sections: [
     { section: 3, html: '  |前一章的文字', startAnchor: 'a', fonts: face, writingMode: 'vertical-rl' },
@@ -272,10 +272,10 @@ test('print overflow check passes paginating layouts and names what Chrome would
   assert.equal(await overflow('vertical-rl', [box('vertical-rl', { width: 20000, height: 986 }),
     box('horizontal-tb', { display: 'inline-block', width: 16, height: 16 })], { scrollWidth: 20000 }), '');
   assert.equal(await overflow('horizontal-tb', [box('horizontal-tb', { width: 672, height: 30000 })], { scrollHeight: 30000 }), '');
-  // Measured on the old layouts: content wider than the page under a horizontal root (E050285211, E050306089 whole book).
+  // Measured on the old layouts: content wider than the page under a horizontal root (直排 A and 直排 B whole book).
   assert.match(await overflow('horizontal-tb', [box('vertical-rl', { width: 2137, height: 600 })], { scrollWidth: 2540 }), /內容超出紙張（2540×986，紙張 672×986）/);
   assert.match(await overflow('vertical-rl', [], { scrollHeight: 1200 }), /內容超出紙張/);
-  // An orthogonal block that fills the page along its own lines (E050363090: one paragraph per page) or does not fit.
+  // An orthogonal block that fills the page along its own lines (直排 C: one paragraph per page) or does not fit.
   assert.match(await overflow('horizontal-tb', [box('vertical-rl', { width: 45, height: 986 })]), /section 7 含有無法分頁的直橫混排區塊（45×986/);
   assert.match(await overflow('vertical-rl', [box('horizontal-tb', { width: 300, height: 1200 })]), /直橫混排/);
   assert.match(await overflow('vertical-rl', [box('horizontal-tb', { width: 300, height: 400, scrollWidth: 900 })]), /直橫混排/);

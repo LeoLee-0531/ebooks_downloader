@@ -312,10 +312,13 @@ const XLINK = 'http://www.w3.org/1999/xlink';
 const base = 'https://streaming-ebook.books.com.tw/book/item/';
 const bridgeSources = {
   'extension/reader-bridge.js': () => fs.readFileSync('extension/reader-bridge.js', 'utf8'),
+  // The userscript calls its bridge directly: the installed function is exposed as `request`.
   'books_capture.user.js': () => {
     const source = fs.readFileSync('books_capture.user.js', 'utf8');
     const from = source.indexOf('function installBooksReaderBridge');
-    return `${source.slice(from, source.indexOf('installBooksReaderBridge(typeof unsafeWindow', from))}installBooksReaderBridge(window);`;
+    const to = source.indexOf('const readerBridge = installBooksReaderBridge(pageWindow);', from);
+    assert.ok(from >= 0 && to > from);
+    return `${source.slice(from, to)}globalThis.request = installBooksReaderBridge(window);`;
   },
 };
 function namedBook(names, { file = 'extension/reader-bridge.js', svg = [], url: makeUrl, extra = {} } = {}) {
@@ -347,12 +350,16 @@ function namedBook(names, { file = 'extension/reader-bridge.js', svg = [], url: 
     postMessage: msg => { if (msg.source === 'BOOKS_DOWNLOADER_READER_RESPONSE') { pending.get(msg.id)(msg); pending.delete(msg.id); } },
   };
   window.top = window.self = window;
-  vm.runInContext(bridgeSources[file](), vm.createContext({ window, URLSearchParams, setTimeout: (fn, ms) => setTimeout(fn, ms >= 30000 ? ms : Math.min(ms, 1)), clearTimeout, Promise, Map, Set, Number, Object }));
-  const send = (operation, index) => new Promise(resolve => {
-    const id = String(++serial);
-    pending.set(id, resolve);
-    listener({ source: window, origin: window.location.origin, data: { source: 'BOOKS_DOWNLOADER_READER_REQUEST', id, operation, index } });
-  });
+  const context = vm.createContext({ window, URLSearchParams, setTimeout: (fn, ms) => setTimeout(fn, ms >= 30000 ? ms : Math.min(ms, 1)), clearTimeout, Promise, Map, Set, Number, Object });
+  vm.runInContext(bridgeSources[file](), context);
+  // Both answer in the extension's message shape ({ ok, result } or { ok: false, error }).
+  const send = context.request
+    ? (operation, index) => context.request(operation, index).then(result => ({ ok: true, result }), error => ({ ok: false, error: error.message }))
+    : (operation, index) => new Promise(resolve => {
+      const id = String(++serial);
+      pending.set(id, resolve);
+      listener({ source: window, origin: window.location.origin, data: { source: 'BOOKS_DOWNLOADER_READER_REQUEST', id, operation, index } });
+    });
   const resize = () => [...resizeListeners].forEach(fn => fn({ type: 'resize' }));
   return { send, requests, url, rendition, resizeListeners, resize, goto: section => { location = section; } };
 }
@@ -431,6 +438,27 @@ for (const file of Object.keys(bridgeSources)) {
     assert.equal(r.result.section, 3);
     assert.deepEqual(t.requests, ['section-3.xhtml', 'section-3.xhtml']);
     assert.equal(t.resizeListeners.size, 0);
+  });
+
+  test(`${file}: a failed navigation blocks the rest of its job, and the next job's info clears it`, async () => {
+    const t = namedBook(pageNames(6), { file }), display = t.rendition.display;
+    t.rendition.display = async () => { throw new Error('display failed'); };
+    assert.equal((await t.send('chapter', 1)).error, 'display failed');
+    t.rendition.display = display;
+    assert.match((await t.send('chapter', 0)).error, /前次閱讀器定位未完成/);
+    const info = await t.send('info');
+    assert.equal(JSON.stringify(info.result), JSON.stringify({ mode: 'fixed', sections: [0, 1, 2, 3, 4, 5] }));
+    const r = await t.send('chapter', 1);
+    assert.equal(r.ok, true, r.error);
+    assert.equal(r.result.section, 3);
+  });
+
+  test(`${file}: requests run one at a time in call order`, async () => {
+    const t = namedBook(pageNames(6), { file }), display = t.rendition.display;
+    t.rendition.display = async target => { await new Promise(r => setTimeout(r, 15)); return display(target); };
+    const [a, b] = await Promise.all([t.send('chapter', 1), t.send('chapter', 0)]);
+    assert.deepEqual([a.result.section, b.result.section], [3, 0]);
+    assert.deepEqual(t.requests, ['section-3.xhtml', 'section-0.xhtml']);
   });
 
   test(`${file}: a reader that snaps back to its old spread without a resize event is displayed again once`, async () => {

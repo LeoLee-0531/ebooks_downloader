@@ -1,30 +1,42 @@
 // ==UserScript==
 // @name         博客來電子書下載工具
 // @namespace    https://github.com/local/ebooks-downloader
-// @version      1.2.3
+// @version      1.3.0
 // @description  在博客來電子書閱讀器直接下載圖片並合併成 PDF，無需安裝其他工具
 // @author       https://leo-lee.dev
 // @license      MIT
-// @match        *://*.books.com.tw/*
+// @match        https://viewer-ebook.books.com.tw/viewer/epub_v3/*
 // @connect      streaming-ebook.books.com.tw
 // @connect      appapi-ebook.books.com.tw
 // @grant        GM_xmlhttpRequest
 // @grant        GM_download
 // @grant        GM_addStyle
 // @grant        unsafeWindow
-// @require      https://unpkg.com/pdf-lib@1.17.1/dist/pdf-lib.min.js
-// @run-at       document-start
-// @all-frames   true
+// @require      https://unpkg.com/pdf-lib@1.17.1/dist/pdf-lib.min.js#sha256=0f9a5cad07941f0826586c94e089d89b918c46e5c17cf2d5a3c6f666e3bc694f
+// @run-at       document-idle
+// @noframes
 // ==/UserScript==
 
 (function () {
   'use strict';
 
+  // 閱讀器的書頁 iframe 與閱讀器同源，頂層即可讀取其中的圖片；腳本只在頂層執行。
+  if (window.top !== window.self) return;
+
   const { PDFDocument } = PDFLib;
   const XLINK = 'http://www.w3.org/1999/xlink';
   const IMG_RE = /https?:\/\/streaming-ebook\.books\.com\.tw\/[^\s"'<>]+\/(?:i-(\d+)|cover)\.jpg[^\s"'<>]*/;
-  const isTop = window.top === window.self;
-  const READER_ORIGIN = 'https://viewer-ebook.books.com.tw';
+  // Tampermonkey 有 @grant 時，腳本的 window 可能是沙箱物件；閱讀器物件只能經 unsafeWindow 取得。
+  const pageWindow = typeof unsafeWindow === 'undefined' ? window : unsafeWindow;
+  const sleep = ms => new Promise(r => setTimeout(r, ms));
+  // 比照擴充套件背景程式的白名單：只請求書頁圖片主機與兩個 API 端點。
+  const IMAGE_ORIGIN = 'https://streaming-ebook.books.com.tw';
+  const API_ORIGIN = 'https://appapi-ebook.books.com.tw';
+  const API_PATHS = new Set(['/V1.7/CMSAPIApp/BookInfo', '/V1.7/CMSAPIApp/BookDownLoadURL']);
+  const REFLOW_UNSUPPORTED = '腳本不支援文字 EPUB（重新排版書），請改用 Chrome 擴充套件';
+  function parseUrl(value) {
+    try { return new URL(value); } catch (_) { return null; }
+  }
 
   // ---------- 圖片收集（備援） ----------
   const captured = new Map(); // pageNum → url
@@ -84,15 +96,15 @@
       document.documentElement.appendChild(a); a.click(); a.remove();
       setTimeout(() => URL.revokeObjectURL(url), 4000);
     });
-    debugLog('READY', '版本 1.2.3');
+    debugLog('READY', '版本 1.3.0');
   }
 
-// Runs in the reader's MAIN world. Only book navigation and page image URLs are exposed.
-// Runs in the reader's MAIN world. Only book navigation and page image URLs are exposed.
-// Runs in the reader's MAIN world. Only book navigation and page image URLs are exposed.
+// Reader navigation over the page's own reader objects (reached through unsafeWindow). Mirrors
+// extension/reader-bridge.js, except that this script calls it directly instead of through postMessage.
+// Returns a function (operation, index) → Promise that runs one request at a time.
 function installBooksReaderBridge(pageWindow) {
   'use strict';
-  if (pageWindow.top !== pageWindow.self) return;
+  if (pageWindow.top !== pageWindow.self) return null;
   let navigation = Promise.resolve();
   let navigationFailed = false;
   const pageSections = new Map();
@@ -119,6 +131,14 @@ function installBooksReaderBridge(pageWindow) {
     const { panel } = model();
     return Object.keys(panel.children).filter(k => /^chapterItem-\d+$/.test(k))
       .map(k => chapter(Number(k.slice('chapterItem-'.length)))).sort((a, b) => a.index - b.index);
+  }
+  function info() {
+    const { book, rendition } = model();
+    const layout = book.package?.metadata?.layout || book.packaging?.metadata?.layout || rendition.settings?.layout;
+    const bookId = new URLSearchParams(pageWindow.location.search || '').get('book_uni_id') || '';
+    const reflowable = layout === 'reflowable' || (layout !== 'pre-paginated' && /_reflowable(?:_|$)/.test(bookId));
+    const sections = book.spine.spineItems?.filter(section => section.linear !== false && section.linear !== 'no').map(section => section.index);
+    return { mode: reflowable ? 'reflowable' : 'fixed', sections: sections || [] };
   }
   // `i-N.jpg` / `cover.jpg` books keep the file-name page (cover = 0). A fixed-layout book whose section
   // images carry no page number is numbered by spine order instead: section S = page S + 1. The choice is
@@ -174,7 +194,7 @@ function installBooksReaderBridge(pageWindow) {
       if (quiet >= 5 && rendition.currentLocation() && views?.length) return;
     }
   }
-  // The whole call ends within 44 s (readerRequest allows 45 s); the target is re-displayed at most twice.
+  // The whole call ends within 44 s (readerRequest allows 50 s); the target is re-displayed at most twice.
   async function display(target, section, expectedPage) {
     if (navigationFailed) throw new Error('前次閱讀器定位未完成，請重新整理後再試');
     const { rendition } = model();
@@ -235,6 +255,11 @@ function installBooksReaderBridge(pageWindow) {
   }
   async function run(operation, index) {
     if (operation === 'toc') return toc();
+    if (operation === 'info') {
+      // Every download/verify job starts with `info`, queued after any earlier navigation settles.
+      navigationFailed = false;
+      return info();
+    }
     if (operation === 'lastPage') {
       const section = model().book.spine.last();
       if (!section || !Number.isInteger(section.index)) throw new Error('閱讀器無法提供書末章節');
@@ -260,21 +285,13 @@ function installBooksReaderBridge(pageWindow) {
     }
     throw new Error('不支援的定位操作');
   }
-  pageWindow.addEventListener('message', event => {
-    const msg = event.data;
-    if (event.source !== pageWindow || event.origin !== pageWindow.location.origin ||
-        msg?.source !== 'BOOKS_DOWNLOADER_READER_REQUEST' || typeof msg.id !== 'string') return;
-    const request = navigation.then(() => run(msg.operation, msg.index));
-    navigation = request.catch(() => {});
-    request.then(result => reply({ ok: true, result }), error => reply({ ok: false, error: error.message }));
-    function reply(result) {
-      pageWindow.postMessage({ source: 'BOOKS_DOWNLOADER_READER_RESPONSE', id: msg.id, ...result }, pageWindow.location.origin);
-    }
-  });
+  return function request(operation, index) {
+    const result = navigation.then(() => run(operation, index));
+    navigation = result.catch(() => {});
+    return result;
+  };
 }
-installBooksReaderBridge(typeof unsafeWindow === "undefined" ? window : unsafeWindow);
-
-
+const readerBridge = installBooksReaderBridge(pageWindow);
 
   // ---------- URL 工具 ----------
   function buildTemplate(sampleUrl) {
@@ -311,35 +328,35 @@ installBooksReaderBridge(typeof unsafeWindow === "undefined" ? window : unsafeWi
   }
 
   // 有 checksum 的網址由閱讀器逐頁授權，不可替換頁碼沿用。
-  let readerRequestCounter = 0;
+  // 橋接與呼叫端在同一個腳本內，直接呼叫，不經 postMessage（沙箱的 window 與頁面 window 可能不是同一物件）。
+  // 逾時須長於橋接端單次定位與核對的上限 44 秒；逾時或停止後，橋接端尚未結束的定位仍在佇列中，
+  // 下一個工作的 `info` 會排在它之後才重設定位狀態。
+  const READER_TIMEOUT_MS = 50000;
   function readerRequest(operation, index) {
     throwIfStopped();
-    const id = `${Date.now()}-${++readerRequestCounter}`;
-    debugLog('READER_REQUEST', `${operation}${index == null ? '' : ` ${index}`}`);
+    const label = `${operation}${index == null ? '' : ` ${index}`}`;
+    debugLog('READER_REQUEST', label);
     return new Promise((resolve, reject) => {
       const signal = taskController?.signal;
-      const timer = setTimeout(() => finish(new Error('閱讀器定位介面逾時，請重新整理後再試')), 45000);
+      let settled = false;
+      const timer = setTimeout(() => finish(new Error('閱讀器定位介面逾時，請重新整理後再試')), READER_TIMEOUT_MS);
       function finish(error, result) {
-        if (error && error.name !== "AbortError") error.name = "ReaderNavigationError";
+        if (settled) return;
+        settled = true;
+        if (error && error.name !== 'AbortError') error.name = 'ReaderNavigationError';
         clearTimeout(timer);
-        window.removeEventListener('message', receive);
         signal?.removeEventListener('abort', abort);
         error ? reject(error) : resolve(result);
       }
       function abort() { finish(new DOMException('已停止下載', 'AbortError')); }
-      function receive(event) {
-        const msg = event.data;
-        if (event.source !== window || event.origin !== window.location.origin ||
-            msg?.source !== 'BOOKS_DOWNLOADER_READER_RESPONSE' || msg.id !== id) return;
-        if (!msg.ok) finish(new Error(msg.error || '閱讀器定位失敗'));
-        else {
-          debugLog('READER_CONFIRMED', `${operation}${index == null ? '' : ` ${index}`}，section ${msg.result?.section ?? '-'}，圖片頁 ${msg.result?.images?.map(item => item.page).join(',') ?? '-'}`);
-          finish(null, msg.result);
-        }
-      }
-      window.addEventListener('message', receive);
       signal?.addEventListener('abort', abort, { once: true });
-      window.postMessage({ source: 'BOOKS_DOWNLOADER_READER_REQUEST', id, operation, index }, window.location.origin);
+      if (!readerBridge) { finish(new Error('找不到閱讀器定位介面，請在閱讀器頁面重新整理後再試')); return; }
+      Promise.resolve().then(() => readerBridge(operation, index)).then(result => {
+        if (settled) return;
+        const imagePages = Array.isArray(result?.images) ? result.images.map(item => item.page).join(',') : '-';
+        debugLog('READER_CONFIRMED', `${label}，section ${result?.section ?? '-'}，圖片頁 ${imagePages}`);
+        finish(null, result);
+      }, error => finish(new Error(error?.message || '閱讀器定位失敗')));
     });
   }
 
@@ -379,6 +396,7 @@ installBooksReaderBridge(typeof unsafeWindow === "undefined" ? window : unsafeWi
     const pageStarted = Date.now();
     let attempt = 0;
     let lastError = new Error('尚未取得圖片網址');
+    let notFound = 0;
     const candidates = [...new Set(urls.filter(Boolean))];
     for (const url of candidates) {
       throwIfStopped();
@@ -399,9 +417,12 @@ installBooksReaderBridge(typeof unsafeWindow === "undefined" ? window : unsafeWi
       } catch (e) {
         debugLog('REQUEST_FAILED', `${label}，${Date.now() - started} ms，${e.message}`);
         if (e.name === 'AbortError' || e.name === 'ReaderNavigationError' || /extension context invalidated/i.test(e.message)) throw e;
+        if (e.status === 404) notFound++;
         lastError = e;
       } finally { clearInterval(heartbeat); }
     }
+    // 每個候選網址都回 HTTP 404 才代表此頁不存在；未指定結尾的下載只以此判斷書末。
+    if (candidates.length && notFound === candidates.length) lastError.pageNotFound = true;
     throw lastError;
   }
 
@@ -416,31 +437,7 @@ installBooksReaderBridge(typeof unsafeWindow === "undefined" ? window : unsafeWi
     const m = url.match(IMG_RE);
     if (!m) return;
     const page = m[1] == null ? 0 : parseInt(m[1], 10);
-    const fullUrl = m[0];
-    if (isTop) {
-      const existing = captured.get(page);
-      if (existing !== fullUrl) {
-        captured.set(page, fullUrl);
-        refreshDetectUI();
-      }
-    } else {
-      // 只送往閱讀器頂層（書頁定位與下載面板所在的來源），其他頂層頁面收不到。
-      try { window.top.postMessage({ __bk: 'url', url: fullUrl }, READER_ORIGIN); } catch (_) {}
-    }
-  }
-
-  function isBooksOrigin(origin) {
-    try {
-      const { protocol, hostname } = new URL(origin);
-      return protocol === 'https:' && (hostname === 'books.com.tw' || hostname.endsWith('.books.com.tw'));
-    } catch (_) { return false; }
-  }
-
-  if (isTop) {
-    window.addEventListener('message', (e) => {
-      if (!isBooksOrigin(e.origin)) return;
-      if (e.data && e.data.__bk === 'url') addUrl(e.data.url);
-    });
+    captured.set(page, m[0]);
   }
 
   function readHref(el) {
@@ -459,29 +456,12 @@ installBooksReaderBridge(typeof unsafeWindow === "undefined" ? window : unsafeWi
     } catch (_) {}
   }
 
+  // 書頁圖片在閱讀器同源的 iframe 內：scanDoc 逐層讀取；頂層的 performance 紀錄補充其他已載入的網址。
+  // 不改寫頁面的 fetch／XMLHttpRequest。
   function scanAll() {
     scanDoc(document);
-    try {
-      (unsafeWindow || window).performance.getEntriesByType('resource').forEach(e => addUrl(e.name));
-    } catch (_) {}
+    try { pageWindow.performance.getEntriesByType('resource').forEach(e => addUrl(e.name)); } catch (_) {}
   }
-
-  // 攔截 fetch / XHR 補充收集
-  try {
-    const _win = unsafeWindow || window;
-    const origFetch = _win.fetch;
-    if (origFetch) {
-      _win.fetch = function (...args) {
-        try { addUrl(args[0] instanceof Request ? args[0].url : String(args[0] || '')); } catch (_) {}
-        return origFetch.apply(this, args);
-      };
-    }
-    const origOpen = _win.XMLHttpRequest.prototype.open;
-    _win.XMLHttpRequest.prototype.open = function (method, url, ...rest) {
-      try { addUrl(String(url || '')); } catch (_) {}
-      return origOpen.apply(this, [method, url, ...rest]);
-    };
-  } catch (_) {}
 
   new MutationObserver(scanAll).observe(document.documentElement || document, {
     childList: true, subtree: true,
@@ -492,70 +472,150 @@ installBooksReaderBridge(typeof unsafeWindow === "undefined" ? window : unsafeWi
 
   // ---------- 下載工具 ----------
   function fetchImage(url) {
+    // 比照擴充套件背景程式：只請求 https 書頁圖片主機。
+    if (parseUrl(url)?.origin !== IMAGE_ORIGIN) {
+      return Promise.reject(Object.assign(new Error('圖片網址不在允許範圍'), { status: 0 }));
+    }
     return new Promise((resolve, reject) => {
       GM_xmlhttpRequest({
         method: 'GET', url, responseType: 'arraybuffer',
         timeout: 10000,
-        onload: (r) => r.status === 200 ? resolve(r.response) : reject(new Error(`HTTP ${r.status}`)),
+        onload: (r) => r.status === 200 ? resolve(r.response) : reject(Object.assign(new Error(`HTTP ${r.status}`), { status: r.status })),
         onerror: () => reject(new Error('網路錯誤')),
         ontimeout: () => reject(new Error('圖片請求逾時')),
       });
     });
   }
 
-  function checkPageExists(url) {
-    return new Promise(resolve => {
-      GM_xmlhttpRequest({
-        method: 'GET', url,
-        onload: r => resolve(r.status === 200),
-        onerror: () => resolve(false),
-      });
+  // 等 GM_download 回報結果才算存檔完成；blob URL 在結束後才撤銷。
+  // 回傳 'saved'（Tampermonkey 回報完成）或 'unconfirmed'（改用 <a download>，無法得知是否存檔成功）；
+  // 使用者按停止時以 AbortError 拒絕。
+  // GM_download 的 name 支援子目錄（可建資料夾）；<a download> 會把 / 濾掉，所以退回時以底線取代。
+  // Tampermonkey 第一次 GM_download 會另開「Browser API Downloads」授權分頁，使用者回應前不會有任何回呼：
+  // 等 PDF_SAVE_HINT_MS 仍無回應就提示一次（每個工作一次）；等到 PDF_SAVE_TIMEOUT_MS 就嘗試取消原本的下載並改用
+  // <a download>，同一工作其餘的檔案也直接改用下載連結，不再各等一次。
+  const PDF_SAVE_HINT_MS = 8000;
+  const PDF_SAVE_TIMEOUT_MS = 120000;
+  let saveHintShown = false;
+  let gmDownloadStalled = false;
+  function resetSaveState() { saveHintShown = false; gmDownloadStalled = false; }
+  function downloadPdf(bytes, filename) {
+    const url = URL.createObjectURL(new Blob([bytes], { type: 'application/pdf' }));
+    const flat = filename.replace(/\//g, '_');
+    const shown = filename.split('/').pop().replace(/\.pdf$/i, '');
+    if (typeof GM_download !== 'function') {
+      fallbackAnchor(url, flat, 'GM_download 不可用');
+      return Promise.resolve('unconfirmed');
+    }
+    if (gmDownloadStalled) {
+      fallbackAnchor(url, flat, '本次工作先前的 GM_download 未回應');
+      return Promise.resolve('unconfirmed');
+    }
+    const signal = taskController?.signal;
+    return new Promise((resolve, reject) => {
+      let outcome = '';   // 結束後為 saved、fallback 或 stopped
+      let handle = null;
+      const started = Date.now();
+      const hintTimer = setTimeout(showHint, PDF_SAVE_HINT_MS);
+      const timer = setTimeout(giveUp, PDF_SAVE_TIMEOUT_MS);
+      signal?.addEventListener('abort', stop, { once: true });
+      function settle(next) {
+        if (outcome) return false;
+        outcome = next;
+        clearTimeout(hintTimer);
+        clearTimeout(timer);
+        signal?.removeEventListener('abort', stop);
+        return true;
+      }
+      function cancelGmDownload() {
+        try {
+          if (typeof handle?.abort === 'function') { handle.abort(); debugLog('PDF_DOWNLOAD_ABORT', '已要求 Tampermonkey 取消原本的下載'); }
+          else debugLog('PDF_DOWNLOAD_ABORT', 'GM_download 未提供 abort()');
+        } catch (error) { debugLog('PDF_DOWNLOAD_ABORT', `取消失敗：${error.message}`); }
+      }
+      // 已改用下載連結或已停止之後才到的回呼：不改變結果，只說明可能多出的檔案。
+      function late(event) {
+        debugLog('PDF_DOWNLOAD_LATE', `${event}，結果已是 ${outcome}`);
+        if (event !== 'onload') return;
+        if (outcome === 'fallback') appendLog(`${shown}：Tampermonkey 在改用瀏覽器下載連結之後才完成原本的下載，下載資料夾可能有兩份相同的 PDF，請刪除多的一份`, 'bk-err');
+        else if (outcome === 'stopped') appendLog(`${shown}：已停止，但 Tampermonkey 仍完成了下載，請到下載資料夾自行刪除`, 'bk-err');
+      }
+      function showHint() {
+        if (outcome) return;
+        debugLog('PDF_DOWNLOAD_WAITING', `${PDF_SAVE_HINT_MS} ms 內沒有任何回呼`);
+        if (saveHintShown) return;
+        saveHintShown = true;
+        appendLog(`Tampermonkey 尚未回應存檔要求：它可能開了一個「Browser API Downloads」授權分頁，請切過去按 Ok；按下後下載會繼續。若 ${PDF_SAVE_TIMEOUT_MS / 1000} 秒內仍無回應，會改用瀏覽器下載連結。`);
+        setStatus('等待授權：請到 Tampermonkey 的「Browser API Downloads」分頁按 Ok');
+      }
+      function giveUp() {
+        if (!settle('fallback')) return;
+        gmDownloadStalled = true;
+        cancelGmDownload();
+        fallbackAnchor(url, flat, `Tampermonkey ${PDF_SAVE_TIMEOUT_MS / 1000} 秒內未回報結果（可能仍在等待授權），已嘗試取消原本的下載`);
+        resolve('unconfirmed');
+      }
+      // 停止：取消原本的下載並立即撤銷 blob（使用者不要這個檔案）。若 Tampermonkey 尚未讀取 blob，
+      // 稍後才授權也存不出檔案；若它仍完成下載，late() 會提示使用者自行刪除。
+      function stop() {
+        if (!settle('stopped')) return;
+        cancelGmDownload();
+        URL.revokeObjectURL(url);
+        debugLog('PDF_DOWNLOAD_STOPPED', '使用者停止，未存檔');
+        reject(new DOMException('已停止下載', 'AbortError'));
+      }
+      function fallback(event, reason) {
+        if (!settle('fallback')) return late(event);
+        fallbackAnchor(url, flat, reason);
+        resolve('unconfirmed');
+      }
+      if (signal?.aborted) { stop(); return; }
+      try {
+        handle = GM_download({
+          url, name: filename, saveAs: false,
+          onload: () => {
+            if (!settle('saved')) return late('onload');
+            URL.revokeObjectURL(url);
+            debugLog('PDF_DOWNLOAD_COMPLETE', `${Date.now() - started} ms`);
+            resolve('saved');
+          },
+          onerror: (detail) => fallback('onerror', `GM_download 失敗：${detail?.error || '未知原因'}`),
+          ontimeout: () => fallback('ontimeout', 'Tampermonkey 回報下載逾時'),
+        });
+      } catch (error) {
+        fallback('throw', `GM_download 無法啟動：${error.message}`);
+      }
     });
   }
 
-  function downloadPdf(bytes, filename) {
-    const blob = new Blob([bytes], { type: 'application/pdf' });
-    const url = URL.createObjectURL(blob);
-    // GM_download 的 name 支援子目錄（可建資料夾）；<a download> 會把 / 濾掉
-    const hasSubDir = filename.includes('/');
-    if (hasSubDir && typeof GM_download === 'function') {
-      GM_download({
-        url, name: filename, saveAs: false,
-        onload: () => setTimeout(() => URL.revokeObjectURL(url), 2000),
-        onerror: () => {
-          // GM_download 失敗時退回單檔（以底線取代路徑分隔）
-          fallbackAnchor(url, filename.replace(/\//g, '_'));
-        },
-        ontimeout: () => fallbackAnchor(url, filename.replace(/\//g, '_')),
-      });
-      return;
-    }
-    fallbackAnchor(url, hasSubDir ? filename.replace(/\//g, '_') : filename);
-  }
-
-  function fallbackAnchor(url, filename) {
+  // 瀏覽器下載連結不回報結果：blob URL 保留一段時間讓下載開始後才撤銷。
+  function fallbackAnchor(url, filename, reason) {
+    debugLog('PDF_DOWNLOAD_FALLBACK', `${reason}，改用瀏覽器下載連結，無法確認是否存檔成功`);
     const a = document.createElement('a');
-    a.href = url; a.download = filename; a.click();
-    setTimeout(() => URL.revokeObjectURL(url), 2000);
+    a.href = url; a.download = filename; a.style.display = 'none';
+    (document.body || document.documentElement).appendChild(a);
+    a.click(); a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 60000);
   }
 
   // ---------- API 自動偵測 ----------
   function gmGet(url) {
+    const target = parseUrl(url);
+    if (target?.origin !== API_ORIGIN || !API_PATHS.has(target.pathname)) return Promise.reject(new Error('request failed'));
     return new Promise((resolve, reject) => {
       GM_xmlhttpRequest({
         method: 'GET', url,
         headers: { 'Accept': 'application/json' },
+        timeout: 15000,
         onload: r => {
           try { resolve(JSON.parse(r.responseText)); }
           catch (e) { reject(e); }
         },
         onerror: () => reject(new Error('request failed')),
+        ontimeout: () => reject(new Error('request failed')),
       });
     });
   }
-
-  // ---------- 逐章點擊偵測（繞過加密目錄）----------
-  const sleep = ms => new Promise(r => setTimeout(r, ms));
 
   // 找目錄清單 <ul id="UiObj-panel-chapter-list">（含 iframe）
   function findChapterListUl(doc = document) {
@@ -581,8 +641,10 @@ installBooksReaderBridge(typeof unsafeWindow === "undefined" ? window : unsafeWi
   // 逐章點擊，偵測每章起始頁（預設只取母章節，即縮排最小者）
   // ---------- 目錄樹：載入、渲染、折疊、選取、下載 ----------
   // 單一路徑元件：移除路徑與控制字元、前後的點與空白，截斷時不拆開代理對，並避開 Windows 保留名稱。
+  // ~、Cc（含 C1）、Cf（零寬字元、軟連字號、方向控制、BOM 等）與非字元碼位也移除：依 Chromium
+  // IsFilenameLegal 的原始碼記憶推論 chrome.downloads 會以 "Invalid filename" 拒絕，未在瀏覽器實測。
   function sanitizeName(s) {
-    const name = Array.from(String(s || '').replace(/\s+/g, ' ').replace(/[\\/:*?"<>|\x00-\x1f\x7f]/g, '').trim())
+    const name = Array.from(String(s || '').replace(/\s+/g, ' ').replace(/[\\/:*?"<>|~\p{Cc}\p{Cf}\p{Noncharacter_Code_Point}]/gu, '').trim())
       .slice(0, 80).join('').replace(/^[.\s]+|[.\s]+$/g, '');
     if (!name) return 'chapter';
     return /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\..*)?$/i.test(name) ? `_${name}` : name;
@@ -696,11 +758,7 @@ installBooksReaderBridge(typeof unsafeWindow === "undefined" ? window : unsafeWi
       throw new Error('閱讀器目錄與下載選單不一致，請重新載入章節選單');
     }
     // 先核對書末：也藉此在定位章節前確定此書的頁碼規則。
-    const last = await readerRequest('lastPage');
-    addReaderImages(last);
-    const lastPage = Math.max(...last.images.map(item => item.page));
-    if (!Number.isFinite(lastPage)) throw new Error('無法確認書末頁碼');
-    debugLog('BOOK_END', `書末第 ${lastPage} 頁，已核對 section ${last.section}`);
+    const lastPage = await readerLastPage();
     const map = new Map();
     for (let k = 0; k < indices.length; k++) {
       const i = indices[k];
@@ -720,10 +778,60 @@ installBooksReaderBridge(typeof unsafeWindow === "undefined" ? window : unsafeWi
     return map;
   }
 
+  async function readerLastPage() {
+    const last = await readerRequest('lastPage');
+    addReaderImages(last);
+    const lastPage = Math.max(...last.images.map(item => item.page));
+    if (!Number.isFinite(lastPage)) throw new Error('無法確認書末頁碼');
+    debugLog('BOOK_END', `書末第 ${lastPage} 頁，已核對 section ${last.section}`);
+    return lastPage;
+  }
+
+  // 閱讀器 `page` 定位只接受已核對的 spine 對應；比照章節偵測，先核對書末與第一個目錄目標。
+  // 依 spine 順序編頁的書不需要額外的對應。
+  async function seedReaderPages(lastPage) {
+    if (lastPage == null) lastPage = await readerLastPage();
+    const targets = spineNumbering ? [] : await readerRequest('toc');
+    if (targets.length) {
+      const first = await readerRequest('chapter', targets[0].index);
+      if (first.section !== targets[0].section) throw new Error('目錄項目 1 的目標與實際書頁不一致');
+      addReaderImages(first);
+    }
+    return lastPage;
+  }
+
+  // 每個工作都先送 `info`：讓閱讀器端清除前一次的定位失敗狀態，並拒絕腳本不支援的文字 EPUB。
+  async function readerFixedLayout() {
+    const info = await readerRequest('info');
+    if (info.mode === 'reflowable') throw new Error(REFLOW_UNSUPPORTED);
+    return info;
+  }
+
+  async function downloadWholeBook(title, endVal) {
+    await readerFixedLayout();
+    let end = endVal ? parseInt(endVal, 10) : NaN;
+    let lastPage;
+    if (!hasPageSignatures() && (isNaN(end) || !templateCandidates().length)) {
+      // 無簽章網址不需閱讀器定位；書末無法核對時退回自動偵測結尾。檔名不含頁碼的書也在此辨識。
+      try { lastPage = await readerLastPage(); }
+      catch (error) {
+        if (error.name === 'AbortError') throw error;
+        debugLog('BOOK_END_UNKNOWN', `${error.message}，改為自動偵測結尾`);
+      }
+    }
+    if (hasPageSignatures()) {
+      lastPage = await seedReaderPages(lastPage);
+      if (isNaN(end)) end = lastPage;
+      else if (end > lastPage) throw new Error(`結束頁超過書末（第 ${lastPage} 頁）`);
+    } else if (isNaN(end) && lastPage != null) end = lastPage;
+    return downloadChapters([{ name: title, start: 1, end }], title, '');  // 整本：單檔，不建資料夾
+  }
+
   // 下載所有勾選的節點（延後偵測頁碼）
   async function downloadSelectedToc(onProgress, verifyOnly = false) {
     const sel = [...tocSelected].sort((a, b) => a - b);
     if (sel.length === 0) throw new Error('尚未勾選任何章節');
+    await readerFixedLayout();
     // 需要頁碼的索引：每個選取節點 + 其子樹邊界節點
     const need = new Set();
     sel.forEach(i => { need.add(i); const e = subtreeEnd(i); if (e < tocNodes.length) need.add(e); });
@@ -732,7 +840,9 @@ installBooksReaderBridge(typeof unsafeWindow === "undefined" ? window : unsafeWi
     const chapters = sel.map(i => {
       const e = subtreeEnd(i);
       const start = pages.get(i);
-      const endPage = e < tocNodes.length ? pages.get(e) - 1 : pages.get(tocNodes.length);
+      // 下一個目錄項目與本項同頁起始時，本項只含該頁；順序顛倒（下一項更早）仍視為錯誤。
+      const next = pages.get(e);
+      const endPage = e < tocNodes.length ? (next === start ? start : next - 1) : pages.get(tocNodes.length);
       // name 帶完整層級路徑 → 下載時形成 書名/祖先.../章節.pdf
       return { name: nodePath(i), start, end: endPage };
     }).filter(c => Number.isFinite(c.start));
@@ -769,8 +879,11 @@ installBooksReaderBridge(typeof unsafeWindow === "undefined" ? window : unsafeWi
         `https://appapi-ebook.books.com.tw/V1.7/CMSAPIApp/BookDownLoadURL?book_uni_id=${encodeURIComponent(bookId)}&t=${Date.now()}`
       );
       if (data.download_link && data.download_token) {
-        apiLink = data.download_link;
-        apiToken = data.download_token;
+        // 下載連結會組成圖片網址：只接受 https 書頁圖片主機。
+        if (parseUrl(data.download_link)?.origin === IMAGE_ORIGIN) {
+          apiLink = data.download_link;
+          apiToken = data.download_token;
+        } else debugLog('API_LINK_REJECTED', '下載連結不在允許的圖片主機，已忽略');
       }
     } catch (_) {}
   }
@@ -781,11 +894,6 @@ installBooksReaderBridge(typeof unsafeWindow === "undefined" ? window : unsafeWi
   }
 
   // ---------- UI（只在 top frame）----------
-  if (!isTop) {
-    if (document.body) scanAll();
-    else document.addEventListener('DOMContentLoaded', scanAll);
-    return;
-  }
 
   // ---------- 圖示（Lucide 風格 inline SVG）----------
   function icon(name, size = 20) {
@@ -801,8 +909,6 @@ installBooksReaderBridge(typeof unsafeWindow === "undefined" ? window : unsafeWi
     };
     return `<svg class="bk-ic" width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${paths[name] || ''}</svg>`;
   }
-
-  function refreshDetectUI() { /* DOM 計數已移除，保留空函式相容呼叫端 */ }
 
   function appendLog(text, cls = '') {
     const log = document.getElementById('bk-log');
@@ -842,7 +948,8 @@ installBooksReaderBridge(typeof unsafeWindow === "undefined" ? window : unsafeWi
     // 每個工作都從空白紀錄開始，失敗時只顯示本次工作的訊息。
     const log = document.getElementById('bk-log');
     if (log) log.innerHTML = '';
-    debugLog('START', '版本 1.2.3');
+    debugLog('START', '版本 1.3.0');
+    resetSaveState();
     const stopBtn = document.getElementById('bk-stop');
     if (stopBtn) stopBtn.disabled = false;
     const prog = document.getElementById('bk-progress');
@@ -887,6 +994,7 @@ installBooksReaderBridge(typeof unsafeWindow === "undefined" ? window : unsafeWi
     const MAX_MISS = 2;
     let done = 0;
     let okCount = 0;
+    let unconfirmed = 0;
 
     for (let ci = 0; ci < chapters.length; ci++) {
       const ch = chapters[ci];
@@ -899,6 +1007,7 @@ installBooksReaderBridge(typeof unsafeWindow === "undefined" ? window : unsafeWi
       let consecutiveMiss = 0;
       let firstError = '';
       let missed = 0;
+      let unknownEnd = '';
       let page = ch.start;
 
       while (true) {
@@ -929,11 +1038,16 @@ installBooksReaderBridge(typeof unsafeWindow === "undefined" ? window : unsafeWi
           missed++;
           if (!firstError) firstError = `第 ${page} 頁：${e.message || '圖片處理失敗'}`;
           if (!fixedEnd) {
+            // 只有確定不存在的頁（HTTP 404）可能是書末；5xx、429、逾時、網路錯誤等無法確認書末，停止且不存檔。
+            if (!e.pageNotFound) { unknownEnd = `第 ${page} 頁：${e.message || '圖片處理失敗'}`; break; }
             consecutiveMiss++;
             if (consecutiveMiss >= MAX_MISS) break;
             page++;
             continue;
           }
+          // 指定結尾的章節缺一頁就不會存檔，不再下載其餘頁面。
+          done += ch.end - page + 1;
+          break;
         }
         if (ok) consecutiveMiss = 0;
         done++;
@@ -946,12 +1060,16 @@ installBooksReaderBridge(typeof unsafeWindow === "undefined" ? window : unsafeWi
         page++;
       }
 
+      if (unknownEnd) {
+        appendLog(`${shortName}：${unknownEnd}，無法確認書末，未產生 PDF。可能是暫時錯誤，請稍後重試，或填入結束頁後再下載`, 'bk-err');
+        continue;
+      }
       if (added === 0) {
         appendLog(`${shortName}：無法取得頁面（${firstError || '頁碼範圍無效'}）`, 'bk-err');
         continue;
       }
 
-      // 未指定結尾時，只有最後連續失敗的頁視為書末；之後又成功的缺頁一律拒絕存檔。
+      // 未指定結尾時，只有最後連續 404 的頁視為書末；之後又成功的缺頁一律拒絕存檔。
       const gaps = fixedEnd ? missed : missed - consecutiveMiss;
       if (gaps) {
         appendLog(`${shortName}：缺少 ${gaps} 頁，未產生不完整 PDF（${firstError}）`, 'bk-err');
@@ -971,23 +1089,29 @@ installBooksReaderBridge(typeof unsafeWindow === "undefined" ? window : unsafeWi
         const path = name => String(name).split('/').map(sanitizeName).join('/');
         const dir = folder === undefined ? (bookTitle ? sanitizeName(bookTitle) + '/' : '') : (folder ? path(folder) + '/' : '');
         const fname = `${dir}${filenameOverride ? sanitizeName(filenameOverride) : path(ch.name)}.pdf`;
-        downloadPdf(pdfBytes, fname);
+        setStatus(`儲存 PDF：${shortName}`);
+        const saved = await downloadPdf(pdfBytes, fname);
         okCount++;
-        appendLog(`${shortName}：已產生 PDF（${added} 頁）`, 'bk-ok');
+        if (saved === 'unconfirmed') {
+          unconfirmed++;
+          appendLog(`${shortName}：已產生 PDF（${added} 頁），但 Tampermonkey 未確認存檔，已改用瀏覽器下載連結；無法確認是否存檔成功，請檢查下載資料夾`);
+        } else appendLog(`${shortName}：已儲存 PDF（${added} 頁）`, 'bk-ok');
       } catch (e) {
         if (e.name === 'AbortError' || e.name === 'ReaderNavigationError' || /extension context invalidated/i.test(e.message)) throw e;
         debugLog('PDF_FAILED', e.message);
-        appendLog(`${shortName}：PDF 產生失敗（${e.message}）`, 'bk-err');
+        appendLog(`${shortName}：PDF 產生或儲存失敗（${e.message}）`, 'bk-err');
       }
     }
 
     setProgress(1);
-    appendLog(`完成：${okCount}/${chapters.length} 個 PDF`);
+    appendLog(`完成：${okCount}/${chapters.length} 個 PDF${unconfirmed ? `（其中 ${unconfirmed} 個無法確認是否存檔成功）` : ''}`);
   }
 
   // 手動輸入的名稱是單一檔名，/ 不代表資料夾。
   async function downloadManualChapters(chapters, skippedNote = '') {
     try {
+      await readerFixedLayout();
+      if (chapters.length && (hasPageSignatures() || !templateCandidates().length)) await seedReaderPages();
       return await downloadChapters(chapters.map(ch => ({ ...ch, name: sanitizeName(ch.name) })));
     } finally {
       // 略過的列在工作結束時再列出。
@@ -1309,11 +1433,7 @@ installBooksReaderBridge(typeof unsafeWindow === "undefined" ? window : unsafeWi
       const btn = document.getElementById('bk-whole-btn');
       const title = document.getElementById('bk-whole-title').value.trim() || 'ebook';
       const endVal = document.getElementById('bk-whole-end').value.trim();
-      const end = endVal ? parseInt(endVal, 10) : NaN;
-      const ch = isNaN(end)
-        ? { name: title, start: 1, end: NaN }  // 留空 → 下載到 404
-        : { name: title, start: 1, end };
-      withProgress(btn, () => downloadChapters([ch], title, ''));  // 整本：單檔，不建資料夾
+      withProgress(btn, () => downloadWholeBook(title, endVal));
     });
 
     (function startTocPoll() {
@@ -1347,6 +1467,7 @@ installBooksReaderBridge(typeof unsafeWindow === "undefined" ? window : unsafeWi
     document.getElementById('bk-verify-selected').addEventListener('click', () => {
       const btn = document.getElementById('bk-verify-selected');
       withProgress(btn, async () => {
+        await readerFixedLayout(); // 新工作開始：讓閱讀器端清除前一次的定位失敗狀態
         const seeds = [...new Set([Math.min(2, tocNodes.length - 1), tocNodes.length - 1, 0])];
         let baseline;
         for (let run = 0; run < seeds.length; run++) {

@@ -60,7 +60,11 @@
 
   async function fetchImage(url) {
     const r = await bgSend({ type: 'FETCH_IMG', url });
-    if (!r.ok) throw new Error(r.status ? `HTTP ${r.status}` : (r.error || '網路錯誤或擴充套件無法連線'));
+    if (!r.ok) {
+      const error = new Error(r.status ? `HTTP ${r.status}` : (r.error || '網路錯誤或擴充套件無法連線'));
+      error.status = r.status || 0;
+      throw error;
+    }
     return b64ToBytes(r.b64);
   }
 
@@ -111,7 +115,7 @@
       document.documentElement.appendChild(a); a.click(); a.remove();
       setTimeout(() => URL.revokeObjectURL(url), 4000);
     });
-    debugLog('READY', '版本 1.3.6');
+    debugLog('READY', '版本 1.3.7');
   }
 
   // ---------- URL 工具 ----------
@@ -225,6 +229,7 @@
     const pageStarted = Date.now();
     let attempt = 0;
     let lastError = new Error('尚未取得圖片網址');
+    let notFound = 0;
     const candidates = [...new Set(urls.filter(Boolean))];
     for (const url of candidates) {
       throwIfStopped();
@@ -245,9 +250,12 @@
       } catch (e) {
         debugLog('REQUEST_FAILED', `${label}，${Date.now() - started} ms，${e.message}`);
         if (e.name === 'AbortError' || e.name === 'ReaderNavigationError' || e.name === 'PdfStorageError' || /extension context invalidated/i.test(e.message)) throw e;
+        if (e.status === 404) notFound++;
         lastError = e;
       } finally { clearInterval(heartbeat); }
     }
+    // 每個候選網址都回 HTTP 404 才代表此頁不存在；未指定結尾的下載只以此判斷書末。
+    if (candidates.length && notFound === candidates.length) lastError.pageNotFound = true;
     throw lastError;
   }
 
@@ -367,8 +375,10 @@
   }
 
   // 單一路徑元件：移除路徑與控制字元、前後的點與空白，截斷時不拆開代理對，並避開 Windows 保留名稱。
+  // ~、Cc（含 C1）、Cf（零寬字元、軟連字號、方向控制、BOM 等）與非字元碼位也移除：依 Chromium
+  // IsFilenameLegal 的原始碼記憶推論 chrome.downloads 會以 "Invalid filename" 拒絕，未在瀏覽器實測。
   function sanitizeName(s) {
-    const name = Array.from(String(s || '').replace(/\s+/g, ' ').replace(/[\\/:*?"<>|\x00-\x1f\x7f]/g, '').trim())
+    const name = Array.from(String(s || '').replace(/\s+/g, ' ').replace(/[\\/:*?"<>|~\p{Cc}\p{Cf}\p{Noncharacter_Code_Point}]/gu, '').trim())
       .slice(0, 80).join('').replace(/^[.\s]+|[.\s]+$/g, '');
     if (!name) return 'chapter';
     return /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\..*)?$/i.test(name) ? `_${name}` : name;
@@ -589,7 +599,9 @@
     const readerInfo = await readerRequest('info');
     if (readerInfo.mode === 'reflowable') {
       const targets = await readerRequest('toc');
-      if (targets.length !== tocNodes.length) throw new Error('閱讀器目錄與下載選單不一致');
+      if (targets.length !== tocNodes.length || targets.some((target, i) => target.index !== i)) {
+        throw new Error('閱讀器目錄與下載選單不一致，請重新載入章節選單');
+      }
       const chapters = sel.map(i => ({ name: nodePath(i), ranges: window.booksReflowPlan.range(targets[i], targets[subtreeEnd(i)], readerInfo.sections), index: i }));
       if (verifyOnly) {
         for (let i = 0; i < chapters.length; i++) {
@@ -782,7 +794,7 @@
     // 每個工作都從空白紀錄開始，失敗時只顯示本次工作的訊息。
     const log = document.getElementById('bk-log');
     if (log) log.innerHTML = '';
-    debugLog('START', '版本 1.3.6');
+    debugLog('START', '版本 1.3.7');
     const stopBtn = document.getElementById('bk-stop');
     if (stopBtn) stopBtn.disabled = false;
     const prog = document.getElementById('bk-progress');
@@ -839,6 +851,7 @@
       let consecutiveMiss = 0;
       let firstError = '';
       let missed = 0;
+      let unknownEnd = '';
       let page = ch.start;
 
       while (true) {
@@ -869,6 +882,8 @@
           missed++;
           if (!firstError) firstError = `第 ${page} 頁：${e.message || '圖片處理失敗'}`;
           if (!fixedEnd) {
+            // 只有確定不存在的頁（HTTP 404）可能是書末；5xx、429、逾時、網路錯誤等無法確認書末，停止且不存檔。
+            if (!e.pageNotFound) { unknownEnd = `第 ${page} 頁：${e.message || '圖片處理失敗'}`; break; }
             consecutiveMiss++;
             if (consecutiveMiss >= MAX_MISS) break;
             page++;
@@ -888,12 +903,16 @@
         page++;
       }
 
+      if (unknownEnd) {
+        appendLog(`${shortName}：${unknownEnd}，無法確認書末，未產生 PDF。可能是暫時錯誤，請稍後重試，或填入結束頁後再下載`, 'bk-err');
+        continue;
+      }
       if (added === 0) {
         appendLog(`${shortName}：無法取得頁面（${firstError || '頁碼範圍無效'}）`, 'bk-err');
         continue;
       }
 
-      // 未指定結尾時，只有最後連續失敗的頁視為書末；之後又成功的缺頁一律拒絕存檔。
+      // 未指定結尾時，只有最後連續 404 的頁視為書末；之後又成功的缺頁一律拒絕存檔。
       const gaps = fixedEnd ? missed : missed - consecutiveMiss;
       if (gaps) {
         appendLog(`${shortName}：缺少 ${gaps} 頁，未產生不完整 PDF（${firstError}）`, 'bk-err');
