@@ -40,7 +40,7 @@ test('missing anchors and reverse chapter order cannot produce overlapping PDFs'
   assert.throws(()=>plan.range({section:2,target:'b'}, {section:0,target:'a'},[0,2]),/順序/);
 });
 
-function setup({ badPdf = false, interrupted = false, renderError = '', slow = false, contexts = null } = {}) {
+function setup({ badPdf = false, interrupted = false, renderError = '', slow = false, contexts = null, layout = { result: { type: 'string', value: '' } } } = {}) {
   let ctx, offscreenListener;
   const events = [], blobs = new Map();
   vm.runInNewContext(fs.readFileSync('extension/pdf-offscreen.js','utf8'), {
@@ -67,6 +67,7 @@ function setup({ badPdf = false, interrupted = false, renderError = '', slow = f
       sendCommand:async(target,method,params)=>{
         events.push([method,target,params]);
         if(method==='Page.printToPDF')return {stream:'pdf-stream'};
+        if(method==='Runtime.evaluate')return layout;
         if(method==='IO.read')return {base64Encoded:true,data:Buffer.from(badPdf?'not-a-pdf':'%PDF-1.7\nfixture').toString('base64'),eof:true};
         return {};
       },
@@ -94,6 +95,27 @@ test('native print attaches only to its own print document and saves a verified 
   assert.equal(events.find(e=>e[0]==='Page.printToPDF')[2].transferMode,'ReturnAsStream');
   assert.equal(events.find(e=>e[0]==='download')[1].filename,'book/chapter.pdf');
   assert.ok(events.find(e=>e[0]==='detach')); assert.ok(events.find(e=>e[0]==='remove'));assert.ok(events.find(e=>e[0]==='release'));
+});
+test('the print document is checked on one emulated page area before printing, then restored',async()=>{
+  const {send,events}=setup();
+  await send({type:'REFLOW_START',filename:'chapter.pdf'});await send({type:'REFLOW_APPEND',index:0,data:'[]'});
+  await send({type:'REFLOW_FINISH'});
+  const methods=events.filter(e=>typeof e[0]==='string'&&/^(Emulation|Runtime|Page)\./.test(e[0])).map(e=>e[0]);
+  assert.deepEqual(methods,['Emulation.setEmulatedMedia','Emulation.setDeviceMetricsOverride','Runtime.evaluate',
+    'Emulation.clearDeviceMetricsOverride','Emulation.setEmulatedMedia','Page.printToPDF']);
+  assert.deepEqual(JSON.parse(JSON.stringify(events.find(e=>e[0]==='Emulation.setDeviceMetricsOverride')[2])),{width:672,height:986,deviceScaleFactor:1,mobile:false});
+  assert.equal(events.find(e=>e[0]==='Runtime.evaluate')[2].expression,'booksPrintOverflow()');
+  assert.deepEqual(events.filter(e=>e[0]==='Emulation.setEmulatedMedia').map(e=>e[2].media),['print','']);
+});
+test('a layout Chrome would clip, or one that cannot be measured, fails instead of saving an incomplete PDF',async()=>{
+  for(const [layout,expected] of [[{result:{type:'string',value:'內容超出紙張（2540×986，紙張 672×986）'}},/PDF 版面不完整，已停止儲存：內容超出紙張/],
+    [{exceptionDetails:{text:'Uncaught'}},/無法量測版面/],[{result:{type:'undefined'}},/無法量測版面/]]){
+    const {send,events}=setup({layout});
+    await send({type:'REFLOW_START',filename:'chapter.pdf'});await send({type:'REFLOW_APPEND',index:0,data:'[]'});
+    await assert.rejects(send({type:'REFLOW_FINISH'}),expected);
+    assert.ok(!events.find(e=>e[0]==='Page.printToPDF'));assert.ok(!events.find(e=>e[0]==='download'));
+    assert.ok(events.find(e=>e[0]==='detach'));assert.ok(events.find(e=>e[0]==='remove'));
+  }
 });
 test('invalid native PDF and interrupted storage fail with cleanup',async()=>{
   for(const option of [{badPdf:true},{interrupted:true},{renderError:'圖片未載入'}]){

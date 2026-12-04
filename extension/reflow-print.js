@@ -39,6 +39,15 @@ async function printReflowJob(job) {
     if (job.cancelled) throw new Error('文字 PDF 工作已取消');
     job.target = { tabId: job.tabId };
     await chrome.debugger.attach(job.target, '1.3');
+    // Lay the document out on one page area (print.css: A4 less 16 mm/18 mm margins = 672.8×986.5 CSS px) and
+    // refuse to save a PDF that would silently lose content Chrome cannot paginate.
+    await printCommand(job.target, 'Emulation.setEmulatedMedia', { media: 'print' });
+    await printCommand(job.target, 'Emulation.setDeviceMetricsOverride', { width: 672, height: 986, deviceScaleFactor: 1, mobile: false });
+    const layout = await printCommand(job.target, 'Runtime.evaluate', { expression: 'booksPrintOverflow()', returnByValue: true });
+    await printCommand(job.target, 'Emulation.clearDeviceMetricsOverride');
+    await printCommand(job.target, 'Emulation.setEmulatedMedia', { media: '' });
+    const overflow = layout?.result?.value;
+    if (overflow !== '') throw new Error(`PDF 版面不完整，已停止儲存：${typeof overflow === 'string' ? overflow : '無法量測版面'}`);
     const printed = await printCommand(job.target, 'Page.printToPDF', {
       printBackground: true, preferCSSPageSize: true, displayHeaderFooter: false,
       transferMode: 'ReturnAsStream', generateTaggedPDF: true,

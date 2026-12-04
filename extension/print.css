@@ -10,8 +10,14 @@ p { orphans: 3; widows: 3; }
 table { max-width: 100%; border-collapse: collapse; }
 tr, img, svg { break-inside: avoid; }
 @media screen { body { padding: 18mm 16mm; } }
+/* A section in another writing mode than the root would print as one clipped page: lay it out in the root's mode. */
+.book-section[data-forced-mode] * { writing-mode: inherit !important; }
 /* 直排：print.js sets data-writing-mode on html only for vertical books; horizontal output is unaffected. */
 html[data-writing-mode="vertical-rl"] { writing-mode: vertical-rl; }
 html[data-writing-mode="vertical-lr"] { writing-mode: vertical-lr; }
 html[data-writing-mode] main { max-width: none; }
-html[data-writing-mode] img, html[data-writing-mode] svg { max-inline-size: 100%; }
+/* 直排 pages progress sideways: an image wider than the page would be sliced across pages. The exporter's
+   inline max-width: 100% resolves against an indefinite width here, so the page width is set explicitly. */
+html[data-writing-mode] img, html[data-writing-mode] svg { max-inline-size: 100%; max-width: calc(178mm - 1lh) !important; }
+/* A horizontal section laid out 直排 keeps its side margins, which now push a full-width image onto a page of its own. */
+html[data-writing-mode] .book-section[data-forced-mode] * { margin-left: 0 !important; margin-right: 0 !important; padding-left: 0 !important; padding-right: 0 !important; }

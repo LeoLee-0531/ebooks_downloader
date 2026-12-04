@@ -12,16 +12,42 @@
     if (name === 'src') return /^\s*(?:data|blob):/i.test(value);
     return !/^on/i.test(name) && !['srcset','action','formaction','ping','background','poster'].includes(name);
   };
+  // The worker calls this before printing, with the viewport set to one page area and print media emulated.
+  // Chrome clips what extends past the page across the axis pages do not advance along. A block whose writing
+  // mode is orthogonal to its parent cannot be split across pages: one larger than a page is clipped, and one
+  // whose lines fill the page wraps against Chrome's print-time size instead, printing one block per page.
+  globalThis.booksPrintOverflow = () => {
+    const html = document.documentElement, slack = 2;
+    html.style.overflow = 'hidden'; // scrollbars would take part of the emulated page
+    try {
+      const width = html.clientWidth, height = html.clientHeight;
+      const vertical = mode => mode.startsWith('vertical');
+      if (html.dataset.writingMode ? html.scrollHeight > height + slack : html.scrollWidth > width + slack) {
+        return `內容超出紙張（${html.scrollWidth}×${html.scrollHeight}，紙張 ${width}×${height}）`;
+      }
+      for (const el of document.querySelectorAll('#book *')) {
+        const style = getComputedStyle(el), own = vertical(style.writingMode);
+        if (['none', 'inline', 'contents'].includes(style.display) || own === vertical(getComputedStyle(el.parentElement).writingMode)) continue;
+        const box = el.getBoundingClientRect();
+        if ((own ? box.height : box.width) >= (own ? height : width) - slack || box.width > width + slack || box.height > height + slack ||
+            el.scrollWidth > el.clientWidth + slack || el.scrollHeight > el.clientHeight + slack) {
+          return `section ${el.closest('.book-section')?.dataset.section ?? '?'} 含有無法分頁的直橫混排區塊（${Math.round(box.width)}×${Math.round(box.height)}，紙張 ${width}×${height}）`;
+        }
+      }
+      return '';
+    } finally { html.style.overflow = ''; }
+  };
   try {
     const info = await send('REFLOW_DOCUMENT');
     const chunks = [];
     for (let i = 0; i < info.count; i++) chunks.push((await send('REFLOW_DOCUMENT', { index: i })).data);
     const sections = JSON.parse(chunks.join(''));
     if (!Array.isArray(sections) || !sections.length) throw new Error('排版章節為空');
-    // 直排 must be on the document root: a vertical section inside a horizontal root is an orthogonal
-    // flow that overflows sideways instead of paginating. One PDF uses the first section's mode.
-    const writingMode = sections[0].writingMode;
-    if (writingMode === 'vertical-rl' || writingMode === 'vertical-lr') document.documentElement.dataset.writingMode = writingMode;
+    // 直排 must be on the document root: Chrome prints a section whose writing mode is orthogonal to the root
+    // as one page and clips the rest. A 直排 book's cover and illustration sections are often horizontal, so the
+    // root takes the mode carrying the most text, and sections in another mode are laid out in the root's mode.
+    const modeOf = item => item.writingMode === 'vertical-rl' || item.writingMode === 'vertical-lr' ? item.writingMode : 'horizontal-tb';
+    const modeText = new Map();
     const root = document.getElementById('book');
     let textLength = 0, images = 0;
     for (const item of sections) {
@@ -42,15 +68,27 @@
         if (!anchor) throw new Error('章節起始錨點不存在，已停止避免內容缺漏');
         const range = parsed.createRange(); range.setStart(parsed.body, 0); range.setEndBefore(anchor); range.deleteContents();
       }
+      // A TOC entry often starts at an anchor at the top of the next section; what is left before it is
+      // empty and would only print as a blank page. Its fonts still apply to the following sections.
+      const empty = (item.startAnchor || item.endAnchor) && !parsed.body.textContent.trim() && !parsed.body.querySelector('img,image,svg,video,canvas,table,hr');
       if (item.fonts) {
         if (!booksReflowPlan.fontFacesOnly(item.fonts)) throw new Error('字型樣式含有 @font-face 以外的內容，已停止排版');
-        const style = document.createElement('style'); style.textContent = item.fonts; section.appendChild(style);
+        const style = document.createElement('style'); style.textContent = item.fonts;
+        (empty ? document.head : section).appendChild(style);
       }
+      if (empty) continue;
+      section.dataset.mode = modeOf(item); section.dataset.section = String(item.section);
       section.append(...parsed.body.childNodes);
-      textLength += section.textContent.length - (item.fonts?.length || 0);
+      const length = section.textContent.length - (item.fonts?.length || 0);
+      textLength += length;
+      modeText.set(section.dataset.mode, (modeText.get(section.dataset.mode) || 0) + length);
       images += section.querySelectorAll('img,image').length;
       root.appendChild(section);
     }
+    let writingMode = modeOf(sections[0]);
+    for (const [mode, length] of modeText) if (length > (modeText.get(writingMode) || 0)) writingMode = mode;
+    if (writingMode !== 'horizontal-tb') document.documentElement.dataset.writingMode = writingMode;
+    for (const section of root.children) if (section.dataset.mode !== writingMode) section.dataset.forcedMode = '';
     // SVG <image> has no complete/naturalWidth; attach load/error now, before any await, so a
     // load that finishes early is not missed. The 20 s cap below still bounds the wait.
     const svgLoads = [...root.querySelectorAll('image')]

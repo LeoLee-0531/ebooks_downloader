@@ -111,7 +111,7 @@
       document.documentElement.appendChild(a); a.click(); a.remove();
       setTimeout(() => URL.revokeObjectURL(url), 4000);
     });
-    debugLog('READY', '版本 1.3.5');
+    debugLog('READY', '版本 1.3.6');
   }
 
   // ---------- URL 工具 ----------
@@ -782,7 +782,7 @@
     // 每個工作都從空白紀錄開始，失敗時只顯示本次工作的訊息。
     const log = document.getElementById('bk-log');
     if (log) log.innerHTML = '';
-    debugLog('START', '版本 1.3.5');
+    debugLog('START', '版本 1.3.6');
     const stopBtn = document.getElementById('bk-stop');
     if (stopBtn) stopBtn.disabled = false;
     const prog = document.getElementById('bk-progress');
