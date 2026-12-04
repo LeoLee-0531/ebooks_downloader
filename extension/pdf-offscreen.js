@@ -1,6 +1,7 @@
 const pdfBuffers = new Map();
-chrome.runtime.onMessage.addListener((msg, _sender, reply) => {
-  if (msg?.target !== 'books-pdf-offscreen') return false;
+chrome.runtime.onMessage.addListener((msg, sender, reply) => {
+  // Only the service worker drives PDF buffers; content scripts (sender.tab) are ignored.
+  if (msg?.target !== 'books-pdf-offscreen' || sender.tab) return false;
   try {
     if (msg.action === 'start') {
       if (pdfBuffers.has(msg.id)) throw new Error('重複的 PDF 傳輸');

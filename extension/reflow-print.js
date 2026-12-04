@@ -1,5 +1,16 @@
 // Native PDF printing is restricted to our temporary print document, never the reader tab.
 const reflowJobs = new Map();
+// A restarted worker has lost its print jobs, so any print document still open is orphaned.
+if (chrome.runtime.getContexts) {
+  chrome.runtime.getContexts({ contextTypes: ['TAB'] }).then(contexts => {
+    const page = chrome.runtime.getURL('print.html');
+    for (const { tabId, documentUrl } of contexts) {
+      if (tabId >= 0 && documentUrl?.split('?')[0] === page && ![...reflowJobs.values()].some(job => job.tabId === tabId)) {
+        chrome.tabs.remove(tabId).catch(() => {});
+      }
+    }
+  }).catch(() => {});
+}
 async function printCommand(target, method, params = {}) {
   let timer;
   try {
