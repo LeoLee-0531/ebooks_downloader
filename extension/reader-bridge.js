@@ -43,6 +43,10 @@ function installBooksReaderBridge(pageWindow) {
     const view = views?.find(view => view.index === section);
     return view?.contents?.document || view?.document;
   }
+  // `i-N.jpg` / `cover.jpg` books keep the file-name page (cover = 0). A fixed-layout book whose section
+  // images carry no page number is numbered by spine order instead: section S = page S + 1. The choice is
+  // made once per book, at the first verified section showing a non-cover image, and never changes.
+  let spineNumbering = null;
   function images(rendition, section) {
     const collection = rendition.views();
     const views = Array.isArray(collection) ? collection : collection?.all?.();
@@ -56,77 +60,161 @@ function installBooksReaderBridge(pageWindow) {
         const url = el.getAttributeNS('http://www.w3.org/1999/xlink', 'href') ||
           el.getAttribute('href') || el.getAttribute('xlink:href') || el.src || '';
         const m = url.match(/^https?:\/\/streaming-ebook\.books\.com\.tw\/[^\s"'<>]+\/(?:i-(\d+)|cover)\.jpg(?:[?#]|$)/);
-        if (!m) continue;
-        const page = m[1] == null ? 0 : Number(m[1]);
-        list.push({ page, url });
+        if (m) list.push({ page: m[1] == null ? 0 : Number(m[1]), url, numbered: m[1] != null });
+        else if (/^https:\/\/streaming-ebook\.books\.com\.tw\/[^\s"'<>?#]+\.(?:jpe?g|png)(?:[?#]|$)/i.test(url)) list.push({ page: null, url });
       }
     }
     return list;
   }
-  async function display(target, section, expectedPage) {
+  function pageImages(found, section, reflowable) {
+    if (!reflowable && spineNumbering == null) {
+      if (found.some(item => item.numbered)) spineNumbering = false;
+      else if (found.some(item => item.page == null)) spineNumbering = true;
+    }
+    if (reflowable || !spineNumbering) return found.filter(item => item.page != null).map(({ page, url }) => ({ page, url }));
+    const urls = [...new Set(found.map(item => item.url))];
+    if (urls.length > 1) throw new Error(`section ${section} 有 ${urls.length} 張書頁圖片，無法依章節順序編頁`);
+    return urls.map(url => ({ page: section + 1, url }));
+  }
+  const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+  // A real viewport resize (e.g. Chrome's debugging infobar appearing or leaving) makes the reader
+  // re-lay out at its previous location, dropping a display still in progress. Watched only while needed.
+  function watchResize() {
+    const watch = { count: 0, stop: () => pageWindow.removeEventListener('resize', onResize) };
+    function onResize() { watch.count++; }
+    pageWindow.addEventListener('resize', onResize);
+    return watch;
+  }
+  // Resize events come in ~120 ms bursts and the reader then re-renders by itself for up to ~2.5 s:
+  // wait for 0.5 s without resizes and a rendered view, or 3 s without resizes, at most ~4 s.
+  async function settle(rendition, watch, deadline) {
+    for (let quiet = 0, n = 0; n < 40 && quiet < 30 && Date.now() < deadline; n++) {
+      const count = watch.count;
+      await sleep(100);
+      quiet = watch.count === count ? quiet + 1 : 0;
+      const collection = rendition.views();
+      const views = Array.isArray(collection) ? collection : collection?.all?.();
+      if (quiet >= 5 && rendition.currentLocation() && views?.length) return;
+    }
+  }
+  // The whole call ends by `deadline` (readerRequest allows 50 s); the target is re-displayed at most twice.
+  async function display(target, section, expectedPage, deadline = Date.now() + 45000, progress) {
     if (navigationFailed) throw new Error('前次閱讀器定位未完成，請重新整理後再試');
     const { rendition } = model();
+    const watch = watchResize();
     let timer;
+    async function locate() {
+      try {
+        await Promise.race([
+          Promise.resolve(rendition.display(target)),
+          new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('閱讀器引擎定位逾時')), Math.min(30000, deadline - Date.now())); }),
+        ]);
+      } finally { clearTimeout(timer); }
+    }
+    // Accept only the requested spine section, never a stable old page or a neighbouring spread.
+    function verified(reflowable) {
+      const location = rendition.currentLocation();
+      const atTarget = location?.start?.index === section || location?.end?.index === section;
+      const list = atTarget ? pageImages(images(rendition, section), section, reflowable) : [];
+      const doc = atTarget && reflowable ? documentFor(rendition, section) : null;
+      const hasContent = doc?.body && (doc.body.textContent.trim() || doc.body.querySelector('img,svg'));
+      if (!(list.length || hasContent) || (expectedPage != null && !list.some(item => item.page === expectedPage))) return null;
+      if (!reflowable && spineNumbering) return { section, images: list, numbering: 'spine' };
+      for (const item of list) pageSections.set(item.page, section);
+      if (list.length === 1) offsets.add(section - list[0].page);
+      return { section, images: list };
+    }
+    // The reader left the target (another section shown, or no view at all) rather than rendering it slowly.
+    function elsewhere() {
+      const location = rendition.currentLocation();
+      const collection = rendition.views();
+      const views = Array.isArray(collection) ? collection : collection?.all?.();
+      return !views?.length || (location?.start?.index !== section && location?.end?.index !== section);
+    }
     try {
-      await Promise.race([
-        Promise.resolve(rendition.display(target)),
-        new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('閱讀器引擎定位逾時')), 30000); }),
-      ]);
-      clearTimeout(timer);
-      // Accept only the requested spine section, never a stable old page or a neighbouring spread.
-      for (let t = 0; t < 150; t++) {
-        const location = rendition.currentLocation();
-        const atTarget = location?.start?.index === section || location?.end?.index === section;
-        const list = atTarget ? images(rendition, section) : [];
-        const doc = atTarget && info().mode === 'reflowable' ? documentFor(rendition, section) : null;
-        const hasContent = doc?.body && (doc.body.textContent.trim() || doc.body.querySelector('img,svg'));
-        if ((list.length || hasContent) && (expectedPage == null || list.some(item => item.page === expectedPage))) {
-          for (const item of list) pageSections.set(item.page, section);
-          if (list.length === 1) offsets.add(section - list[0].page);
-          return { section, images: list };
-        }
-        await new Promise(resolve => setTimeout(resolve, 100));
+      let seen = watch.count, redisplays = 0, t = 0;
+      await locate();
+      const reflowable = info().mode === 'reflowable';
+      while (t++ < 150 && Date.now() < deadline) {
+        const result = verified(reflowable);
+        if (result) return result;
+        // The reader normally confirms within ~1.5 s. A real resize, or its delayed re-layout ~2 s later
+        // that fires no event, can snap it back to its old section: display the target again (twice at most).
+        const resized = watch.count !== seen;
+        if (redisplays < 2 && (resized || (t > 35 && elsewhere()))) {
+          if (resized) {
+            await settle(rendition, watch, deadline);
+            seen = watch.count;
+            const shown = verified(reflowable); // the reader may have re-rendered the target by itself
+            if (shown) return shown;
+          }
+          redisplays++;
+          progress?.(resized ? `視窗尺寸改變，閱讀器重新排版後重新定位 section ${section}（第 ${redisplays} 次）`
+            : `閱讀器未停在目標章節，重新定位 section ${section}（第 ${redisplays} 次）`);
+          await locate();
+          t = 0; // fresh wait budget
+        } else await sleep(100);
       }
       throw new Error(`閱讀器目標未核對成功（section ${section}${expectedPage == null ? '' : `，第 ${expectedPage} 頁`}）`);
     } catch (error) {
       navigationFailed = true;
       throw error;
-    } finally { clearTimeout(timer); }
+    } finally { clearTimeout(timer); watch.stop(); }
   }
   async function run(operation, index, progress) {
     if (operation === 'toc') return toc();
-    if (operation === 'info') return info();
+    if (operation === 'info') {
+      // Every download/verify job starts with `info`, queued after any earlier navigation settles.
+      navigationFailed = false;
+      return info();
+    }
     if (operation === 'lastPage') {
       const section = model().book.spine.last();
       if (!section || !Number.isInteger(section.index)) throw new Error('閱讀器無法提供書末章節');
-      return display(section.href, section.index);
+      return display(section.href, section.index, undefined, undefined, progress);
     }
     if (!Number.isInteger(index) || index < 0) throw new Error('定位索引無效');
     if (operation === 'chapter') {
       const item = chapter(index);
-      return display(item.target, item.section);
+      return display(item.target, item.section, undefined, undefined, progress);
     }
     if (operation === 'exportSection') {
       if (info().mode !== 'reflowable') throw new Error('此書不是重新排版 EPUB');
       const { book, rendition } = model();
       const section = book.spine.get(index);
       if (!section || !info().sections.includes(index)) throw new Error('內容章節索引無效');
-      await display(section.href, index);
-      if (typeof pageWindow.booksExportReflowDocument !== 'function') throw new Error('文字 EPUB 匯出模組未載入，請更新套件');
-      return { section: index, ...await pageWindow.booksExportReflowDocument(documentFor(rendition, index), progress) };
+      // A resize during the export replaces the section document: re-verify once, never export a stale
+      // document. 85 s in all (readerRequest allows 90 s); the export itself stops after 35 s.
+      const end = Date.now() + 85000;
+      for (let attempt = 0; ; attempt++) {
+        await display(section.href, index, undefined, Math.min(Date.now() + 45000, end - 35000), progress);
+        if (typeof pageWindow.booksExportReflowDocument !== 'function') throw new Error('文字 EPUB 匯出模組未載入，請更新套件');
+        const doc = documentFor(rendition, index), watch = watchResize();
+        let exported, failure;
+        try { exported = await pageWindow.booksExportReflowDocument(doc, progress); } catch (error) { failure = error; } finally { watch.stop(); }
+        if (!watch.count && documentFor(rendition, index) === doc) {
+          if (failure) throw failure;
+          return { section: index, ...exported };
+        }
+        if (attempt || end - Date.now() < 45000) {
+          navigationFailed = true;
+          throw new Error(`閱讀器在匯出文字時重新排版（section ${index}），已停止以免匯出不完整的內容`);
+        }
+        progress(`閱讀器在匯出時重新排版，重新核對 section ${index}`);
+      }
     }
     if (operation === 'page') {
       const { book } = model();
-      let sectionIndex = pageSections.get(index);
+      let sectionIndex = spineNumbering ? index - 1 : pageSections.get(index);
       // Fixed-layout books often have one numbered image per section. Verify every candidate
       // against the requested image number; an offset is never treated as proof of success.
       if (sectionIndex == null && offsets.size === 1 && pageSections.size >= 2) {
         sectionIndex = index + [...offsets][0];
       }
       if (sectionIndex == null) throw new Error(`第 ${index} 頁尚無可核對的 spine 對應`);
-      const section = book.spine.get(sectionIndex);
+      const section = sectionIndex >= 0 && book.spine.get(sectionIndex);
       if (!section) throw new Error(`第 ${index} 頁超出閱讀器章節範圍`);
-      return display(section.href, sectionIndex, index);
+      return display(section.href, sectionIndex, index, undefined, progress);
     }
     throw new Error('不支援的定位操作');
   }

@@ -7,10 +7,14 @@
   const XLINK = 'http://www.w3.org/1999/xlink';
   const IMG_RE = /https?:\/\/streaming-ebook\.books\.com\.tw\/[^\s"'<>]+\/(?:i-(\d+)|cover)\.jpg[^\s"'<>]*/;
   const isTop = window.top === window.self;
+  const READER_ORIGIN = 'https://viewer-ebook.books.com.tw';
   const sleep = ms => new Promise(r => setTimeout(r, ms));
 
   // ---------- 圖片收集（備援） ----------
   const captured = new Map(); // pageNum → url
+  // 圖片檔名不含頁碼的書由閱讀器依 spine 順序編頁（第 1 頁＝section 0），網址只取自閱讀器核對結果。
+  let spineNumbering = false;
+  const READER_IMG_RE = /^https:\/\/streaming-ebook\.books\.com\.tw\/[^\s"'<>?#]+\.(?:jpe?g|png)(?:[?#][^\s"'<>]*)?$/i;
 
   // ---------- API 偵測快取 ----------
   let apiLink = null;
@@ -58,13 +62,6 @@
     const r = await bgSend({ type: 'FETCH_IMG', url });
     if (!r.ok) throw new Error(r.status ? `HTTP ${r.status}` : (r.error || '網路錯誤或擴充套件無法連線'));
     return b64ToBytes(r.b64);
-  }
-
-  async function checkPageExists(url) {
-    try {
-      const r = await bgSend({ type: 'CHECK_PAGE', url });
-      return !!r.ok;
-    } catch (_) { return false; }
   }
 
   async function gmGet(url) {
@@ -159,7 +156,9 @@
     debugLog('READER_REQUEST', `${operation}${index == null ? '' : ` ${index}`}`);
     return new Promise((resolve, reject) => {
       const signal = taskController?.signal;
-      const timer = setTimeout(() => finish(new Error('閱讀器定位介面逾時，請重新整理後再試')), 45000);
+      // 須長於閱讀器端最壞情況：定位與核對（含視窗縮放後重新定位）共 45 秒，文字匯出含重新核對共 85 秒。
+      const timeoutMs = operation === 'exportSection' ? 90000 : 50000;
+      const timer = setTimeout(() => finish(new Error('閱讀器定位介面逾時，請重新整理後再試')), timeoutMs);
       function finish(error, result) {
         if (error && error.name !== "AbortError") error.name = "ReaderNavigationError";
         clearTimeout(timer);
@@ -173,7 +172,7 @@
         if (event.source !== window || event.origin !== window.location.origin || msg?.id !== id) return;
         if (msg.source === 'BOOKS_DOWNLOADER_READER_PROGRESS') {
           debugLog('READER_PROGRESS', msg.detail);
-          setStatus(`匯出文字：${msg.detail}`);
+          if (operation === 'exportSection') setStatus(`匯出文字：${msg.detail}`);
           return;
         }
         if (msg.source !== 'BOOKS_DOWNLOADER_READER_RESPONSE') return;
@@ -191,23 +190,35 @@
   }
 
   function hasPageSignatures() {
-    return [...captured.values()].some(url => new URL(url).searchParams.has('checksum'));
+    return spineNumbering || [...captured.values()].some(url => new URL(url).searchParams.has('checksum'));
+  }
+  function addReaderImages(result) {
+    if (result.numbering === 'spine' && !spineNumbering) {
+      spineNumbering = true;
+      captured.clear(); resolvedTemplate = null;
+      debugLog('PAGE_NUMBERING', '圖片檔名不含頁碼，改依閱讀器章節順序編頁（第 1 頁＝section 0）');
+    }
+    for (const item of result.images || []) {
+      if (!spineNumbering) addUrl(item.url);
+      else if (Number.isInteger(item.page) && READER_IMG_RE.test(item.url)) captured.set(item.page, item.url);
+    }
   }
   async function captureReaderPage(page, refresh = false) {
     scanAll();
     if (!refresh && captured.has(page)) return captured.get(page);
     if (refresh) captured.delete(page);
     const result = await readerRequest('page', page);
-    for (const item of result.images) addUrl(item.url);
+    addReaderImages(result);
     if (!result.images.some(item => item.page === page) || !captured.has(page)) {
       throw new Error(`閱讀器未確認第 ${page} 頁，已拒絕下載`);
     }
     return captured.get(page);
   }
 
-  async function fetchPageImage(page) {
+  async function fetchPageImage(page, refresh = false) {
     const signed = hasPageSignatures();
-    if (signed) await captureReaderPage(page);
+    // 重試時重新向閱讀器取得此頁網址，避免沿用已失效的逐頁簽章。
+    if (signed) await captureReaderPage(page, refresh);
     const urls = [captured.get(page)];
     if (!signed && resolvedTemplate) urls.push(getPageUrl(resolvedTemplate, page));
     if (!signed) urls.push(...templateCandidates().map(tmpl => getPageUrl(tmpl, page)));
@@ -228,7 +239,8 @@
         debugLog('RESPONSE', `${label}，${Date.now() - started} ms，${bytes.byteLength} bytes`);
         const format = imageFormat(bytes);
         debugLog('FORMAT', `${label}，${format}`);
-        resolvedTemplate = buildTemplate(url);
+        // 只有含頁碼的網址可當範本；封面網址套用到其他頁仍會取得封面。
+        if (/\/i-\d+\.jpg/.test(url)) resolvedTemplate = buildTemplate(url);
         return bytes;
       } catch (e) {
         debugLog('REQUEST_FAILED', `${label}，${Date.now() - started} ms，${e.message}`);
@@ -246,7 +258,7 @@
 
   // ---------- 圖片收集邏輯 ----------
   function addUrl(url) {
-    if (!url || typeof url !== 'string') return;
+    if (!url || typeof url !== 'string' || spineNumbering) return;
     const m = url.match(IMG_RE);
     if (!m) return;
     const page = m[1] == null ? 0 : parseInt(m[1], 10);
@@ -257,13 +269,21 @@
         captured.set(page, fullUrl);
       }
     } else {
-      try { window.top.postMessage({ __bk: 'url', url: fullUrl }, '*'); } catch (_) {}
+      // 只送往閱讀器頂層（書頁定位與下載面板所在的來源），其他頂層頁面收不到。
+      try { window.top.postMessage({ __bk: 'url', url: fullUrl }, READER_ORIGIN); } catch (_) {}
     }
+  }
+
+  function isBooksOrigin(origin) {
+    try {
+      const { protocol, hostname } = new URL(origin);
+      return protocol === 'https:' && (hostname === 'books.com.tw' || hostname.endsWith('.books.com.tw'));
+    } catch (_) { return false; }
   }
 
   if (isTop) {
     window.addEventListener('message', (e) => {
-      if (!e.origin.endsWith('.books.com.tw') && e.origin !== 'https://books.com.tw') return;
+      if (!isBooksOrigin(e.origin)) return;
       if (e.data && e.data.__bk === 'url') addUrl(e.data.url);
     });
   }
@@ -325,18 +345,6 @@
     } finally { clearInterval(heartbeat); }
   }
 
-  function anchorDownload(bytes, filename) {
-    const blob = new Blob([bytes], { type: 'application/pdf' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = filename;
-    document.documentElement.appendChild(a);
-    a.click();
-    a.remove();
-    setTimeout(() => URL.revokeObjectURL(url), 4000);
-  }
-
   // ---------- 目錄偵測 ----------
   function findChapterListUl(doc = document) {
     try {
@@ -349,20 +357,6 @@
     return null;
   }
 
-  function readCurrentPages(doc = document, set = new Set()) {
-    try {
-      doc.querySelectorAll('img[src], image').forEach(el => {
-        const u = readHref(el);
-        const m = u && u.match(/\/(?:i-(\d+)|cover)\.jpg/);
-        if (m) set.add(m[1] == null ? 0 : parseInt(m[1], 10));
-      });
-      doc.querySelectorAll('iframe').forEach(f => {
-        try { if (f.contentDocument) readCurrentPages(f.contentDocument, set); } catch (_) {}
-      });
-    } catch (_) {}
-    return [...set].sort((a, b) => a - b);
-  }
-
   function liIndent(li) {
     const span = li.querySelector('span');
     if (!span) return 0;
@@ -372,13 +366,17 @@
     return Number.isFinite(cs) ? cs : 0;
   }
 
+  // 單一路徑元件：移除路徑與控制字元、前後的點與空白，截斷時不拆開代理對，並避開 Windows 保留名稱。
   function sanitizeName(s) {
-    return (s || '').replace(/[\\/:*?"<>|]/g, '').replace(/\s+/g, ' ').trim().slice(0, 80) || 'chapter';
+    const name = Array.from(String(s || '').replace(/\s+/g, ' ').replace(/[\\/:*?"<>|\x00-\x1f\x7f]/g, '').trim())
+      .slice(0, 80).join('').replace(/^[.\s]+|[.\s]+$/g, '');
+    if (!name) return 'chapter';
+    return /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\..*)?$/i.test(name) ? `_${name}` : name;
   }
 
   function loadTocTree() {
     const ul = findChapterListUl();
-    if (!ul) throw new Error('找不到目錄，請先在閱讀器點開「目錄」面板');
+    if (!ul) throw new Error('找不到閱讀器目錄，書本可能尚未載入完成');
     const lis = Array.from(ul.querySelectorAll('li'));
     if (lis.length === 0) throw new Error('目錄是空的');
     const indents = lis.map(liIndent);
@@ -478,6 +476,8 @@
     if (targets.length !== tocNodes.length || targets.some((target, i) => target.index !== i)) {
       throw new Error('閱讀器目錄與下載選單不一致，請重新載入章節選單');
     }
+    // 先核對書末：也藉此在定位章節前確定此書的頁碼規則。
+    const lastPage = await readerLastPage();
     const map = new Map();
     for (let k = 0; k < indices.length; k++) {
       const i = indices[k];
@@ -487,19 +487,100 @@
       if (result.section !== targets[i].section || !result.images?.length) {
         throw new Error(`目錄項目 ${i + 1} 的目標與實際書頁不一致`);
       }
-      for (const item of result.images) addUrl(item.url);
+      addReaderImages(result);
       const pg = Math.min(...result.images.map(item => item.page));
       debugLog('TOC_RESULT', `目錄項目 ${i + 1}，起始頁 ${pg}，已核對 section ${result.section}`);
       map.set(i, pg);
       if (onProgress) onProgress(k + 1, indices.length, tocNodes[i].name, pg);
     }
+    map.set(tocNodes.length, lastPage);
+    return map;
+  }
+
+  async function readerLastPage() {
     const last = await readerRequest('lastPage');
-    for (const item of last.images) addUrl(item.url);
+    addReaderImages(last);
     const lastPage = Math.max(...last.images.map(item => item.page));
     if (!Number.isFinite(lastPage)) throw new Error('無法確認書末頁碼');
-    map.set(tocNodes.length, lastPage);
     debugLog('BOOK_END', `書末第 ${lastPage} 頁，已核對 section ${last.section}`);
-    return map;
+    return lastPage;
+  }
+
+  // 閱讀器 `page` 定位只接受已核對的 spine 對應；比照章節偵測，先核對書末與第一個目錄目標。
+  // 依 spine 順序編頁的書不需要額外的對應。
+  async function seedReaderPages(lastPage) {
+    if (lastPage == null) lastPage = await readerLastPage();
+    const targets = spineNumbering ? [] : await readerRequest('toc');
+    if (targets.length) {
+      const first = await readerRequest('chapter', targets[0].index);
+      if (first.section !== targets[0].section) throw new Error('目錄項目 1 的目標與實際書頁不一致');
+      addReaderImages(first);
+    }
+    return lastPage;
+  }
+
+  async function downloadWholeBook(title, endVal) {
+    const info = await readerRequest('info');
+    if (info.mode === 'reflowable') {
+      if (endVal) throw new Error('文字 EPUB 沒有固定頁碼，請清空結束頁數或改選章節下載');
+      if (!info.sections.length) throw new Error('無法取得文字 EPUB 內容順序');
+      return downloadReflowChapters([{ name: title, ranges: info.sections.map(section => ({ section })) }], title);
+    }
+    let end = endVal ? parseInt(endVal, 10) : NaN;
+    let lastPage;
+    if (!hasPageSignatures() && (isNaN(end) || !templateCandidates().length)) {
+      // 無簽章網址不需閱讀器定位；書末無法核對時退回自動偵測結尾。檔名不含頁碼的書也在此辨識。
+      try { lastPage = await readerLastPage(); }
+      catch (error) {
+        if (error.name === 'AbortError') throw error;
+        debugLog('BOOK_END_UNKNOWN', `${error.message}，改為自動偵測結尾`);
+      }
+    }
+    if (hasPageSignatures()) {
+      lastPage = await seedReaderPages(lastPage);
+      if (isNaN(end)) end = lastPage;
+      else if (end > lastPage) throw new Error(`結束頁超過書末（第 ${lastPage} 頁）`);
+    } else if (isNaN(end) && lastPage != null) end = lastPage;
+    return downloadChapters([{ name: title, start: 1, end }], title, '');
+  }
+
+  async function downloadManualChapters(chapters, skippedNote = '') {
+    try {
+      if ((await readerRequest('info')).mode === 'reflowable') throw new Error('文字 EPUB 請使用章節選單，無法指定固定頁碼');
+      if (chapters.length && (hasPageSignatures() || !templateCandidates().length)) await seedReaderPages();
+      // 手動輸入的名稱是單一檔名，/ 不代表資料夾。
+      return await downloadChapters(chapters.map(ch => ({ ...ch, name: sanitizeName(ch.name) })));
+    } finally {
+      // 略過的列在工作結束時再列出。
+      if (skippedNote) appendLog(skippedNote, 'bk-err');
+    }
+  }
+
+  // 手動頁碼列：完全空白的列忽略；缺頁碼或範圍顛倒的列標示錯誤並略過，其餘照常下載。
+  function classifyManualRows(rows) {
+    const chapters = [], invalid = [];
+    rows.forEach(({ name, start, end }, i) => {
+      if (!name && !start && !end) return;
+      const s = parseInt(start, 10), e = parseInt(end, 10);
+      const [reason, fields] = isNaN(s) && isNaN(e) ? ['請填起始與結束頁', ['start', 'end']]
+        : isNaN(e) ? ['請填結束頁', ['end']] : isNaN(s) ? ['請填起始頁', ['start']]
+        : e < s ? ['結束頁不可小於起始頁', ['start', 'end']] : ['', []];
+      if (reason) invalid.push({ index: i, reason, fields });
+      else chapters.push({ name: name || `chapter${i + 1}`, start: s, end: e });
+    });
+    return { chapters, invalid };
+  }
+
+  // ready 為 false 時沒有可下載的列：顯示原因，不啟動下載工作。
+  function planManualRows(rows) {
+    const { chapters, invalid } = classifyManualRows(rows);
+    const note = invalid.length
+      ? `已略過 ${invalid.length} 列：${invalid.map(row => `第 ${row.index + 1} 列（${row.reason}）`).join('、')}` : '';
+    if (chapters.length) return { ready: true, chapters, invalid, note };
+    const log = document.getElementById('bk-log');
+    if (log && !taskController) log.innerHTML = '';
+    appendLog(note ? `沒有可下載的章節，${note}` : '請填寫至少一個章節的起始與結束頁。', 'bk-err');
+    return { ready: false, chapters, invalid, note };
   }
 
   async function downloadSelectedToc(onProgress, verifyOnly = false) {
@@ -527,7 +608,9 @@
     const chapters = sel.map(i => {
       const e = subtreeEnd(i);
       const start = pages.get(i);
-      const endPage = e < tocNodes.length ? pages.get(e) - 1 : pages.get(tocNodes.length);
+      // 下一個目錄項目與本項同頁起始時，本項只含該頁；順序顛倒（下一項更早）仍視為錯誤。
+      const next = pages.get(e);
+      const endPage = e < tocNodes.length ? (next === start ? start : next - 1) : pages.get(tocNodes.length);
       return { name: nodePath(i), start, end: endPage };
     }).filter(c => Number.isFinite(c.start));
 
@@ -544,9 +627,11 @@
   }
 
   async function downloadReflowChapters(chapters, wholeTitle) {
-    document.getElementById('bk-log').innerHTML = '';
+    let fallbackFonts = false; // 使用者已同意（本次工作內不再詢問）以替代字型列印
     for (let ci = 0; ci < chapters.length; ci++) {
-      const chapter = chapters[ci], sections = [];
+      const chapter = chapters[ci], sections = [], sentFonts = new Set();
+      const shortName = String(chapter.name).split('/').pop();
+      let fontWarned = false;
       throwIfStopped();
       debugLog('REFLOW_CHAPTER', `${ci + 1}/${chapters.length}，${chapter.ranges.length} 個內容區段`);
       for (let si = 0; si < chapter.ranges.length; si++) {
@@ -556,7 +641,25 @@
         const exported = await readerRequest('exportSection', item.section);
         if (exported.section !== item.section || !exported.html) throw new Error('文字章節內容與目標不一致');
         debugLog('REFLOW_CONTENT', `section ${item.section}，${exported.textLength} 字元，${exported.images} 張圖片`);
-        sections.push({ ...exported, ...item });
+        let fonts = exported.fonts || '';
+        // 列印頁只接受純 @font-face；在送出前詢問使用者，而不是讓背景列印分頁失敗。
+        if (fonts && !window.booksReflowPlan.fontFacesOnly(fonts)) {
+          debugLog('FONT_CSS_UNEXPECTED', `section ${item.section}，${fonts.length} 字元`);
+          if (!fallbackFonts && !window.confirm(`「${shortName}」內嵌的字型樣式含有非預期的內容。\n繼續將以替代字型列印（字型可能與閱讀器不同）。\n\n要繼續嗎？`)) {
+            taskController?.abort();
+            debugLog('STOP', '使用者拒絕以替代字型列印');
+            throw new Error(`「${shortName}」的字型樣式含有非預期內容，已依使用者選擇停止下載`);
+          }
+          fallbackFonts = true;
+          fonts = '';
+          debugLog('FONT_FALLBACK', `section ${item.section} 改用替代字型`);
+          if (!fontWarned) appendLog(`${shortName}：字型樣式含有非預期內容，已改用替代字型`);
+          fontWarned = true;
+        }
+        // @font-face 對整份列印文件生效：同一 PDF 內相同的字型樣式只傳送一次。
+        if (sentFonts.has(fonts)) fonts = '';
+        if (fonts) sentFonts.add(fonts);
+        sections.push({ ...exported, ...item, fonts });
       }
       const bookTitle = document.getElementById('bk-whole-title')?.value?.trim() || apiBookTitle || 'ebook';
       const filename = wholeTitle ? `${sanitizeName(wholeTitle)}.pdf` : `${sanitizeName(bookTitle)}/${chapter.name}.pdf`;
@@ -676,6 +779,9 @@
     if (taskController) { appendLog('下載進行中，請先停止目前工作。', 'bk-err'); return; }
     taskController = new AbortController();
     diagnosticLines.length = 0;
+    // 每個工作都從空白紀錄開始，失敗時只顯示本次工作的訊息。
+    const log = document.getElementById('bk-log');
+    if (log) log.innerHTML = '';
     debugLog('START', '版本 1.3.4');
     const stopBtn = document.getElementById('bk-stop');
     if (stopBtn) stopBtn.disabled = false;
@@ -716,7 +822,6 @@
         throw new Error(`章節頁碼範圍無效：${ch.name}（${ch.start}–${ch.end}），請重新偵測`);
       }
     }
-    document.getElementById('bk-log').innerHTML = '';
     const hasFixedEnd = chapters.every(c => !isNaN(c.end));
     const totalPages = hasFixedEnd ? chapters.reduce((s, c) => s + (c.end - c.start + 1), 0) : 0;
     const MAX_MISS = 2;
@@ -743,7 +848,7 @@
         try {
           let bytes;
           for (let retry = 0; retry < 3; retry++) {
-            try { bytes = await fetchPageImage(page); break; }
+            try { bytes = await fetchPageImage(page, retry > 0); break; }
             catch (error) {
               if (error.name === 'AbortError' || error.name === 'ReaderNavigationError' || /extension context invalidated/i.test(error.message) || retry === 2) throw error;
               debugLog('PAGE_RETRY', `第 ${page} 頁，第 ${retry + 1} 次重試，${error.message}`);
@@ -769,6 +874,9 @@
             page++;
             continue;
           }
+          // 指定結尾的章節缺一頁就不會存檔，不再下載其餘頁面。
+          done += ch.end - page + 1;
+          break;
         }
         if (ok) consecutiveMiss = 0;
         done++;
@@ -785,8 +893,10 @@
         continue;
       }
 
-      if (missed && fixedEnd) {
-        appendLog(`${shortName}：缺少 ${missed} 頁，未產生不完整 PDF（${firstError}）`, 'bk-err');
+      // 未指定結尾時，只有最後連續失敗的頁視為書末；之後又成功的缺頁一律拒絕存檔。
+      const gaps = fixedEnd ? missed : missed - consecutiveMiss;
+      if (gaps) {
+        appendLog(`${shortName}：缺少 ${gaps} 頁，未產生不完整 PDF（${firstError}）`, 'bk-err');
         continue;
       }
       try {
@@ -798,12 +908,13 @@
         debugLog('PDF_READY', `${pdfBytes.byteLength} bytes`);
         const uiTitle = (document.getElementById('bk-whole-title') || {}).value?.trim() || '';
         const bookTitle = uiTitle || apiBookTitle || '';
-        const dir = folder === undefined ? (bookTitle ? sanitizeName(bookTitle) + '/' : '') : (folder ? folder + '/' : '');
-        const fname = `${dir}${filenameOverride || ch.name}.pdf`;
+        // 目錄章節名稱是刻意以 / 分隔的子資料夾路徑（nodePath），逐段清理；覆寫檔名則是單一元件。
+        const path = name => String(name).split('/').map(sanitizeName).join('/');
+        const dir = folder === undefined ? (bookTitle ? sanitizeName(bookTitle) + '/' : '') : (folder ? path(folder) + '/' : '');
+        const fname = `${dir}${filenameOverride ? sanitizeName(filenameOverride) : path(ch.name)}.pdf`;
         await downloadPdf(pdfBytes, fname);
         okCount++;
         appendLog(`${shortName}：已產生 PDF（${added} 頁）`, 'bk-ok');
-        if (missed && fixedEnd) appendLog(`${shortName}：缺少 ${missed} 頁（${firstError}）`, 'bk-err');
       } catch (e) {
         if (e.name === 'AbortError' || e.name === 'ReaderNavigationError' || e.name === 'PdfStorageError' || /extension context invalidated/i.test(e.message)) throw e;
         debugLog('PDF_FAILED', e.message);
@@ -828,8 +939,22 @@
     tr.querySelector('.bk-start').value = start;
     tr.querySelector('.bk-end').value = end;
     tr.querySelector('.bk-del').addEventListener('click', () => { tr.remove(); updateChapterThead(); });
+    tr.addEventListener('input', () => clearManualRow(tr));
     tbody.appendChild(tr);
     updateChapterThead();
+  }
+
+  function clearManualRow(tr) {
+    tr.querySelector('.bk-row-msg')?.remove();
+    tr.querySelectorAll('.bk-in').forEach(input => input.removeAttribute('aria-invalid'));
+  }
+  function markManualRow(tr, { reason, fields }) {
+    clearManualRow(tr);
+    const msg = document.createElement('div');
+    msg.className = 'bk-err bk-row-msg';
+    msg.textContent = reason;
+    tr.querySelector('.bk-name').after(msg);
+    for (const field of fields) tr.querySelector(`.bk-${field}`).setAttribute('aria-invalid', 'true');
   }
 
   function updateChapterThead() {
@@ -882,7 +1007,6 @@
       color:#171717;padding:10px 12px;font-size:15px;font-family:inherit;transition:border .15s, box-shadow .15s}
     #bk-panel .bk-finput::placeholder{color:#9ca3af}
     #bk-panel .bk-finput:focus{outline:none;border-color:#171717;box-shadow:0 0 0 3px rgba(23,23,23,.08)}
-    #bk-panel .bk-end-hint{font-size:12.5px;color:#6b7280;margin-top:6px;display:none}
     #bk-panel input[type=number].bk-finput, #bk-panel input[type=number].bk-in{-moz-appearance:textfield;appearance:textfield}
     #bk-panel input[type=number].bk-finput::-webkit-outer-spin-button,
     #bk-panel input[type=number].bk-finput::-webkit-inner-spin-button,
@@ -894,6 +1018,8 @@
     #bk-panel .bk-in{width:100%;background:#fff;border:1px solid #e5e5e5;border-radius:8px;
       color:#171717;padding:7px 9px;font-size:14px;font-family:inherit}
     #bk-panel .bk-in:focus{outline:none;border-color:#171717;box-shadow:0 0 0 3px rgba(23,23,23,.07)}
+    #bk-panel .bk-in[aria-invalid="true"]{border-color:#dc2626}
+    #bk-panel .bk-row-msg{font-size:12px;margin-top:3px}
     #bk-panel .bk-del{background:transparent;color:#9ca3af;border:none;cursor:pointer;padding:5px;
       border-radius:7px;display:flex;align-items:center;justify-content:center;transition:.15s}
     #bk-panel .bk-del:hover{background:#fef2f2;color:#dc2626}
@@ -979,13 +1105,12 @@
       <div class="bk-field">
         <div class="bk-flabel">結束頁（書本總頁數）</div>
         <input class="bk-finput" id="bk-whole-end" type="number" min="1" placeholder="留空 = 自動下載至結尾">
-        <div class="bk-end-hint" id="bk-whole-end-hint"></div>
       </div>
       <button class="bk-btn bk-primary" id="bk-whole-btn">${icon('download', 18)}下載整本 PDF</button>
     </div>
 
     <div class="bk-sec" id="bk-sec-chapter">
-      <p class="bk-hint" id="bk-toc-hint">請在閱讀器點開「目錄」面板，目錄將自動載入。</p>
+      <p class="bk-hint" id="bk-toc-hint">正在讀取閱讀器目錄…若書本載入完成後仍未出現，請重新整理頁面。</p>
       <div id="bk-toc-wrap" style="display:none">
         <div class="bk-toc-actions">
           <button class="bk-mini" id="bk-toc-all">全選</button>
@@ -1074,7 +1199,6 @@
       const endInput = document.getElementById('bk-whole-end');
       endInput.disabled = true;
       endInput.placeholder = '文字電子書會依內容自動分頁';
-      document.getElementById('bk-whole-end-hint').textContent = '使用 A4 重新排版，PDF 頁數可能與閱讀器不同。';
       document.querySelector('.bk-adv').style.display = 'none';
     }
 
@@ -1088,17 +1212,7 @@
       const btn = document.getElementById('bk-whole-btn');
       const title = document.getElementById('bk-whole-title').value.trim() || 'ebook';
       const endVal = document.getElementById('bk-whole-end').value.trim();
-      const end = endVal ? parseInt(endVal, 10) : NaN;
-      const ch = isNaN(end) ? { name: title, start: 1, end: NaN } : { name: title, start: 1, end };
-      withProgress(btn, async () => {
-        const info = await readerRequest('info');
-        if (info.mode === 'reflowable') {
-          if (endVal) throw new Error('文字 EPUB 沒有固定頁碼，請清空結束頁數或改選章節下載');
-          if (!info.sections.length) throw new Error('無法取得文字 EPUB 內容順序');
-          return downloadReflowChapters([{ name: title, ranges: info.sections.map(section => ({ section })) }], title);
-        }
-        return downloadChapters([ch], title, '');
-      });
+      withProgress(btn, () => downloadWholeBook(title, endVal));
     });
 
     (function startTocPoll() {
@@ -1132,6 +1246,7 @@
     document.getElementById('bk-verify-selected').addEventListener('click', () => {
       const btn = document.getElementById('bk-verify-selected');
       withProgress(btn, async () => {
+        await readerRequest('info'); // 新工作開始：讓閱讀器端清除前一次的定位失敗狀態
         const seeds = [...new Set([Math.min(2, tocNodes.length - 1), tocNodes.length - 1, 0])];
         let baseline;
         for (let run = 0; run < seeds.length; run++) {
@@ -1157,17 +1272,17 @@
     });
 
     document.getElementById('bk-chapter-btn').addEventListener('click', () => {
-      const rows = document.querySelectorAll('#bk-tbody tr');
-      const chapters = Array.from(rows).map((tr, i) => ({
-        name: tr.querySelector('.bk-name').value.trim() || `chapter${i + 1}`,
-        start: parseInt(tr.querySelector('.bk-start').value, 10),
-        end: parseInt(tr.querySelector('.bk-end').value, 10),
-      })).filter(ch => !isNaN(ch.start) && !isNaN(ch.end) && ch.end >= ch.start);
+      const rows = Array.from(document.querySelectorAll('#bk-tbody tr'));
+      rows.forEach(clearManualRow);
+      const plan = planManualRows(rows.map(tr => ({
+        name: tr.querySelector('.bk-name').value.trim(),
+        start: tr.querySelector('.bk-start').value.trim(),
+        end: tr.querySelector('.bk-end').value.trim(),
+      })));
+      for (const row of plan.invalid) markManualRow(rows[row.index], row);
+      if (!plan.ready) return;
       const btn = document.getElementById('bk-chapter-btn');
-      withProgress(btn, async () => {
-        if ((await readerRequest('info')).mode === 'reflowable') throw new Error('文字 EPUB 請使用章節選單，無法指定固定頁碼');
-        return downloadChapters(chapters);
-      });
+      withProgress(btn, () => downloadManualChapters(plan.chapters, plan.note));
     });
   }
 
