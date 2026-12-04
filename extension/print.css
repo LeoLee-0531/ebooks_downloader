@@ -10,3 +10,8 @@ p { orphans: 3; widows: 3; }
 table { max-width: 100%; border-collapse: collapse; }
 tr, img, svg { break-inside: avoid; }
 @media screen { body { padding: 18mm 16mm; } }
+/* 直排：print.js sets data-writing-mode on html only for vertical books; horizontal output is unaffected. */
+html[data-writing-mode="vertical-rl"] { writing-mode: vertical-rl; }
+html[data-writing-mode="vertical-lr"] { writing-mode: vertical-lr; }
+html[data-writing-mode] main { max-width: none; }
+html[data-writing-mode] img, html[data-writing-mode] svg { max-inline-size: 100%; }

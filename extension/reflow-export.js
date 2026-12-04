@@ -42,16 +42,39 @@ window.booksExportReflowDocument = async function (doc, notify) {
     })());
     return cache.get(resolved);
   }
+  // url("a)b.png") must not end at the ) inside the quoted URL.
+  const cssUrls = css => [...css.matchAll(/url\(\s*(?:"((?:[^"\\]|\\.)*)"|'((?:[^'\\]|\\.)*)'|([^"')\s]*))\s*\)/g)]
+    .map(match => ({ text: match[0], url: (match[1] ?? match[2] ?? match[3]).replace(/\\(.)/g, '$1') }));
+  async function inlineUrls(css, base) {
+    for (const { text, url } of cssUrls(css)) {
+      const data = String(await resource(url, base)).replace(/["\\]/g, '\\$&');
+      css = css.replace(text, () => `url("${data}")`);
+    }
+    return css;
+  }
   const properties = ['font-family','font-size','font-weight','font-style','line-height','color','background-color',
     'text-align','text-indent','text-decoration','letter-spacing','word-spacing','white-space','direction','writing-mode',
     'margin-top','margin-bottom','margin-left','margin-right','padding-top','padding-bottom','padding-left','padding-right',
-    'border-top','border-bottom','border-left','border-right','list-style-type','list-style-position','vertical-align'];
+    'border-top','border-bottom','border-left','border-right','list-style-type','list-style-position','vertical-align','visibility'];
+  // A dark reader theme paints every element light-on-dark, which is unreadable on white paper.
+  // Drop only values equal to the theme's inherited colours, so author-specified colours survive.
+  const view = doc.defaultView;
+  const bodyStyle = view.getComputedStyle(doc.body), rootStyle = view.getComputedStyle(doc.documentElement || doc.body);
+  const luminance = value => {
+    const m = String(value).match(/rgba?\(([^)]*)\)/);
+    const [r, g, b, a = 1] = m ? m[1].split(/[\s,/]+/).filter(Boolean).map(Number) : [];
+    return m && a > 0 ? 0.2126 * r + 0.7152 * g + 0.0722 * b : null;
+  };
+  const bodyBackground = bodyStyle.getPropertyValue('background-color');
+  const themeBackground = luminance(bodyBackground) == null ? rootStyle.getPropertyValue('background-color') : bodyBackground;
+  const themeColor = bodyStyle.getPropertyValue('color');
+  const darkTheme = (luminance(themeBackground) ?? 255) < 128 || (luminance(themeColor) ?? 0) > 160;
   // Pair before removal, so scripts and other excluded nodes cannot shift the matching elements.
   const sourceNodes = [doc.body, ...doc.body.querySelectorAll('*')];
   // Keep stable original-to-copy pairing until all styles have been copied.
   const paired = doc.body.cloneNode(true);
   const copies = [paired, ...paired.querySelectorAll('*')];
-  const usedFamilies = new Set();
+  const usedFamilies = new Set(), boxed = new WeakSet();
   notify(`複製 ${sourceNodes.length} 個內容元素與圖片`);
   for (let i = 0; i < sourceNodes.length; i++) {
     const original = sourceNodes[i], copy = copies[i];
@@ -59,7 +82,16 @@ window.booksExportReflowDocument = async function (doc, notify) {
     const computed = doc.defaultView.getComputedStyle(original);
     computed.fontFamily.split(',').forEach(name => usedFamilies.add(window.booksReflowFonts.family(name)));
     copy.removeAttribute('style');
-    for (const prop of properties) copy.style.setProperty(prop, computed.getPropertyValue(prop));
+    // The reader's dark theme sets light text on the elements themselves (body stays black), so
+    // light text is also dropped unless it sits on a background the book itself painted.
+    const ownBackground = computed.getPropertyValue('background-color');
+    if ((luminance(ownBackground) != null && ownBackground !== themeBackground) || boxed.has(original.parentElement)) boxed.add(original);
+    for (const prop of properties) {
+      const value = computed.getPropertyValue(prop);
+      if (darkTheme && prop === 'color' && (value === themeColor || (!boxed.has(original) && (luminance(value) ?? 0) > 160))) continue;
+      if (darkTheme && prop === 'background-color' && value === themeBackground) continue;
+      copy.style.setProperty(prop, value);
+    }
     if (computed.display === 'none') copy.style.display = 'none';
     for (const attr of [...copy.attributes]) {
       if (/^on/i.test(attr.name) || ['href','srcset','formaction','action','contenteditable'].includes(attr.name)) copy.removeAttribute(attr.name);
@@ -74,11 +106,7 @@ window.booksExportReflowDocument = async function (doc, notify) {
       if (url) { const data = await resource(url); copy.setAttribute('href', data); copy.setAttributeNS('http://www.w3.org/1999/xlink','xlink:href',data); }
     }
     const background = computed.backgroundImage;
-    if (background && background !== 'none') {
-      let replaced = background;
-      for (const match of background.matchAll(/url\(["']?([^"')]+)["']?\)/g)) replaced = replaced.replace(match[0], `url("${await resource(match[1])}")`);
-      copy.style.backgroundImage = replaced;
-    }
+    if (background && background !== 'none') copy.style.backgroundImage = await inlineUrls(background);
   }
   paired.querySelectorAll('script,noscript,style,link,meta,iframe,object,embed,form').forEach(el => el.remove());
   paired.removeAttribute('style'); // Reader columns/viewport must not constrain print pagination.
@@ -99,15 +127,18 @@ window.booksExportReflowDocument = async function (doc, notify) {
   notify(`字型樣式共 ${faces.length} 項，本章需 ${selected.length} 項`);
   let fontDone = 0;
   const fonts = (await window.booksReflowFonts.pool(selected,async ({rule,base}) => {
-    let css = rule.cssText;
-    for (const match of css.matchAll(/url\(["']?([^"')]+)["']?\)/g)) css = css.replace(match[0], `url("${await resource(match[1], base)}")`);
+    const css = await inlineUrls(rule.cssText, base);
     notify(`字型資源 ${++fontDone}/${selected.length} 已讀取`);
     return css;
   })).join('\n');
   const html = paired.innerHTML;
   if (!html.trim()) throw new Error('章節內容為空，已拒絕產生空白 PDF');
+  // Only body's content is serialised, so the root's writing mode (直排 sets it on html) must travel
+  // separately; print.js applies it to its own root so columns paginate instead of overflowing.
+  const writingMode = bodyStyle.getPropertyValue('writing-mode') || rootStyle.getPropertyValue('writing-mode');
   notify('文字章節與資源匯出完成');
-  return { html, fonts, textLength: paired.textContent.length, images: paired.querySelectorAll('img,image').length };
+  return { html, fonts, textLength: paired.textContent.length, images: paired.querySelectorAll('img,image').length,
+    writingMode: ['horizontal-tb', 'vertical-rl', 'vertical-lr'].includes(writingMode) ? writingMode : 'horizontal-tb' };
   };
   try { return await Promise.race([execute(), expired]); }
   finally { clearTimeout(totalTimer); controller.abort(); }

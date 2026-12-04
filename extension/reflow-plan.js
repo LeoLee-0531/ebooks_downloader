@@ -16,7 +16,13 @@
       endAnchor: end && i === list.length - 1 && section === end.section ? endAnchor : '',
     }));
   }
-  const api = { range };
+  // The fonts CSS applies to the whole print document: only @font-face blocks whose URLs are data:.
+  // Shared by content.js (asks the user) and print.js (rejects as the last line of defence).
+  function fontFacesOnly(css) {
+    return /^\s*(?:@font-face\s*\{[^{}]*\}\s*)*$/i.test(css) && !css.includes('\\') &&
+      [...css.matchAll(/url\(\s*["']?/gi)].every(match => css.startsWith('data:', match.index + match[0].length));
+  }
+  const api = { range, fontFacesOnly };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   else root.booksReflowPlan = api;
 })(typeof window === 'undefined' ? this : window);

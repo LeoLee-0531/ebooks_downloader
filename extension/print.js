@@ -6,12 +6,22 @@
     if (!result?.ok) throw new Error(result?.error || '文字 PDF 排版工作未回應');
     return result;
   };
+  // Only data: images may keep a link attribute (SVG <image> uses href and xlink:href); <use> may point inside the document.
+  const keepAttribute = (el, name, value) => {
+    if (name === 'href' || name === 'xlink:href') return (el.localName === 'image' && /^\s*data:/i.test(value)) || (el.localName === 'use' && value.startsWith('#'));
+    if (name === 'src') return /^\s*(?:data|blob):/i.test(value);
+    return !/^on/i.test(name) && !['srcset','action','formaction','ping','background','poster'].includes(name);
+  };
   try {
     const info = await send('REFLOW_DOCUMENT');
     const chunks = [];
     for (let i = 0; i < info.count; i++) chunks.push((await send('REFLOW_DOCUMENT', { index: i })).data);
     const sections = JSON.parse(chunks.join(''));
     if (!Array.isArray(sections) || !sections.length) throw new Error('排版章節為空');
+    // 直排 must be on the document root: a vertical section inside a horizontal root is an orthogonal
+    // flow that overflows sideways instead of paginating. One PDF uses the first section's mode.
+    const writingMode = sections[0].writingMode;
+    if (writingMode === 'vertical-rl' || writingMode === 'vertical-lr') document.documentElement.dataset.writingMode = writingMode;
     const root = document.getElementById('book');
     let textLength = 0, images = 0;
     for (const item of sections) {
@@ -19,7 +29,7 @@
       const parsed = new DOMParser().parseFromString(item.html, 'text/html');
       parsed.querySelectorAll('script,noscript,style,link,meta,iframe,object,embed,form,animate,animateMotion,animateTransform,set').forEach(el => el.remove());
       for (const el of parsed.body.querySelectorAll('*')) for (const attr of [...el.attributes]) {
-        if (/^on/i.test(attr.name) || ['href','srcset','action','formaction'].includes(attr.name)) el.removeAttribute(attr.name);
+        if (!keepAttribute(el, attr.name.toLowerCase(), attr.value)) el.removeAttribute(attr.name);
       }
       // Crop at actual EPUB fragment anchors when two TOC entries share one section.
       if (item.endAnchor) {
@@ -32,12 +42,27 @@
         if (!anchor) throw new Error('章節起始錨點不存在，已停止避免內容缺漏');
         const range = parsed.createRange(); range.setStart(parsed.body, 0); range.setEndBefore(anchor); range.deleteContents();
       }
-      if (item.fonts) { const style = document.createElement('style'); style.textContent = item.fonts; section.appendChild(style); }
+      if (item.fonts) {
+        if (!booksReflowPlan.fontFacesOnly(item.fonts)) throw new Error('字型樣式含有 @font-face 以外的內容，已停止排版');
+        const style = document.createElement('style'); style.textContent = item.fonts; section.appendChild(style);
+      }
       section.append(...parsed.body.childNodes);
       textLength += section.textContent.length - (item.fonts?.length || 0);
       images += section.querySelectorAll('img,image').length;
       root.appendChild(section);
     }
+    // SVG <image> has no complete/naturalWidth; attach load/error now, before any await, so a
+    // load that finishes early is not missed. The 20 s cap below still bounds the wait.
+    const svgLoads = [...root.querySelectorAll('image')]
+      .filter(image => image.getAttribute('href') || image.getAttribute('xlink:href'))
+      .map((image, index) => {
+        const settled = new Promise((resolve, reject) => {
+          image.addEventListener('load', () => resolve(), { once: true });
+          image.addEventListener('error', () => reject(new Error(`列印 SVG 圖片 #${index + 1} 載入失敗`)), { once: true });
+        });
+        settled.catch(() => {});
+        return settled;
+      });
     let loadingStage = '字型';
     const printImages = [...root.querySelectorAll('img')];
     // Reading-mode lazy loading must not survive into a background print document.
@@ -66,7 +91,7 @@
       loadingStage = '圖片';
       // complete + intrinsic dimensions confirm image loading. Page.printToPDF performs
       // decoding for its own render; do not gate it on a screen-presentation decode promise.
-      await Promise.all(printImages.map(waitImage));
+      await Promise.all([...printImages.map(waitImage), ...svgLoads]);
       // Background print tabs may never receive animation frames. Native printing does
       // its own layout; force final metrics here without waiting for a visible paint.
       root.getBoundingClientRect();
