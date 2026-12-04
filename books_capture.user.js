@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         博客來電子書下載工具
 // @namespace    https://github.com/local/ebooks-downloader
-// @version      1.2.2
+// @version      1.2.3
 // @description  在博客來電子書閱讀器直接下載圖片並合併成 PDF，無需安裝其他工具
 // @author       https://leo-lee.dev
 // @license      MIT
@@ -84,7 +84,7 @@
       document.documentElement.appendChild(a); a.click(); a.remove();
       setTimeout(() => URL.revokeObjectURL(url), 4000);
     });
-    debugLog('READY', '版本 1.2.2');
+    debugLog('READY', '版本 1.2.3');
   }
 
 // Runs in the reader's MAIN world. Only book navigation and page image URLs are exposed.
@@ -842,7 +842,7 @@ installBooksReaderBridge(typeof unsafeWindow === "undefined" ? window : unsafeWi
     // 每個工作都從空白紀錄開始，失敗時只顯示本次工作的訊息。
     const log = document.getElementById('bk-log');
     if (log) log.innerHTML = '';
-    debugLog('START', '版本 1.2.2');
+    debugLog('START', '版本 1.2.3');
     const stopBtn = document.getElementById('bk-stop');
     if (stopBtn) stopBtn.disabled = false;
     const prog = document.getElementById('bk-progress');
