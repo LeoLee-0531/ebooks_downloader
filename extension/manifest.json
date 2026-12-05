@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "博客來電子書下載工具",
-  "version": "1.3.7",
+  "version": "1.3.8",
   "description": "在博客來閱讀器將固定版面圖片或重新排版文字 EPUB 下載為 PDF",
   "minimum_chrome_version": "118",
   "permissions": [
