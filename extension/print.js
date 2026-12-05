@@ -1,5 +1,11 @@
 (async function () {
   'use strict';
+  // Book content goes into this document later. Take the document objects first: an element with a `name`
+  // (or an <object> with an `id`) would otherwise shadow document.fonts, document.documentElement and the like.
+  const html = document.documentElement, head = document.head, fonts = document.fonts, root = document.getElementById('book');
+  const parser = new DOMParser(), createElement = document.createElement.bind(document);
+  // Fonts and images get 20 s, plus 250 ms per MiB of section data (reflow-print.js waits longer for the whole page).
+  const RESOURCE_WAIT_MS = 20000, RESOURCE_PER_MIB_MS = 250;
   const id = new URLSearchParams(location.search).get('id');
   const send = async (type, extra = {}) => {
     const result = await chrome.runtime.sendMessage({ type, id, ...extra });
@@ -7,17 +13,18 @@
     return result;
   };
   // Only data: images may keep a link attribute (SVG <image> uses href and xlink:href); <use> may point inside the document.
+  // `name` is dropped so no element becomes a named property of `document`.
   const keepAttribute = (el, name, value) => {
     if (name === 'href' || name === 'xlink:href') return (el.localName === 'image' && /^\s*data:/i.test(value)) || (el.localName === 'use' && value.startsWith('#'));
     if (name === 'src') return /^\s*(?:data|blob):/i.test(value);
-    return !/^on/i.test(name) && !['srcset','action','formaction','ping','background','poster'].includes(name);
+    return !/^on/i.test(name) && !['srcset','action','formaction','ping','background','poster','name'].includes(name);
   };
   // The worker calls this before printing, with the viewport set to one page area and print media emulated.
   // Chrome clips what extends past the page across the axis pages do not advance along. A block whose writing
   // mode is orthogonal to its parent cannot be split across pages: one larger than a page is clipped, and one
   // whose lines fill the page wraps against Chrome's print-time size instead, printing one block per page.
   globalThis.booksPrintOverflow = () => {
-    const html = document.documentElement, slack = 2;
+    const slack = 2;
     html.style.overflow = 'hidden'; // scrollbars would take part of the emulated page
     try {
       const width = html.clientWidth, height = html.clientHeight;
@@ -25,7 +32,7 @@
       if (html.dataset.writingMode ? html.scrollHeight > height + slack : html.scrollWidth > width + slack) {
         return `內容超出紙張（${html.scrollWidth}×${html.scrollHeight}，紙張 ${width}×${height}）`;
       }
-      for (const el of document.querySelectorAll('#book *')) {
+      for (const el of root.querySelectorAll('*')) {
         const style = getComputedStyle(el), own = vertical(style.writingMode);
         if (['none', 'inline', 'contents'].includes(style.display) || own === vertical(getComputedStyle(el.parentElement).writingMode)) continue;
         const box = el.getBoundingClientRect();
@@ -38,21 +45,32 @@
     } finally { html.style.overflow = ''; }
   };
   try {
+    // One JSON line per section (content.js): the whole book is never joined into one string.
     const info = await send('REFLOW_DOCUMENT');
-    const chunks = [];
-    for (let i = 0; i < info.count; i++) chunks.push((await send('REFLOW_DOCUMENT', { index: i })).data);
-    const sections = JSON.parse(chunks.join(''));
-    if (!Array.isArray(sections) || !sections.length) throw new Error('排版章節為空');
+    const sections = [];
+    let parts = [], dataLength = 0;
+    for (let i = 0; i < info.count; i++) {
+      const chunk = (await send('REFLOW_DOCUMENT', { index: i })).data;
+      dataLength += chunk.length;
+      let start = 0, end;
+      while ((end = chunk.indexOf('\n', start)) >= 0) {
+        parts.push(chunk.slice(start, end));
+        sections.push(JSON.parse(parts.join('')));
+        parts = []; start = end + 1;
+      }
+      if (start < chunk.length) parts.push(chunk.slice(start));
+    }
+    if (parts.length) throw new Error('排版資料不完整');
+    if (!sections.length || sections.some(item => !item || typeof item !== 'object')) throw new Error('排版章節為空');
     // 直排 must be on the document root: Chrome prints a section whose writing mode is orthogonal to the root
     // as one page and clips the rest. A 直排 book's cover and illustration sections are often horizontal, so the
     // root takes the mode carrying the most text, and sections in another mode are laid out in the root's mode.
     const modeOf = item => item.writingMode === 'vertical-rl' || item.writingMode === 'vertical-lr' ? item.writingMode : 'horizontal-tb';
     const modeText = new Map();
-    const root = document.getElementById('book');
     let textLength = 0, images = 0;
     for (const item of sections) {
-      const section = document.createElement('section'); section.className = 'book-section';
-      const parsed = new DOMParser().parseFromString(item.html, 'text/html');
+      const section = createElement('section'); section.className = 'book-section';
+      const parsed = parser.parseFromString(item.html, 'text/html');
       parsed.querySelectorAll('script,noscript,style,link,meta,iframe,object,embed,form,animate,animateMotion,animateTransform,set').forEach(el => el.remove());
       for (const el of parsed.body.querySelectorAll('*')) for (const attr of [...el.attributes]) {
         if (!keepAttribute(el, attr.name.toLowerCase(), attr.value)) el.removeAttribute(attr.name);
@@ -70,11 +88,13 @@
       }
       // A TOC entry often starts at an anchor at the top of the next section; what is left before it is
       // empty and would only print as a blank page. Its fonts still apply to the following sections.
-      const empty = (item.startAnchor || item.endAnchor) && !parsed.body.textContent.trim() && !parsed.body.querySelector('img,image,svg,video,canvas,table,hr');
+      // The exporter writes CSS background images into the style attribute: such an element is content.
+      const empty = (item.startAnchor || item.endAnchor) && !parsed.body.textContent.trim() &&
+        !parsed.body.querySelector('img,image,svg,video,canvas,table,hr,[style*="background-image"]');
       if (item.fonts) {
         if (!booksReflowPlan.fontFacesOnly(item.fonts)) throw new Error('字型樣式含有 @font-face 以外的內容，已停止排版');
-        const style = document.createElement('style'); style.textContent = item.fonts;
-        (empty ? document.head : section).appendChild(style);
+        const style = createElement('style'); style.textContent = item.fonts;
+        (empty ? head : section).appendChild(style);
       }
       if (empty) continue;
       section.dataset.mode = modeOf(item); section.dataset.section = String(item.section);
@@ -87,7 +107,7 @@
     }
     let writingMode = modeOf(sections[0]);
     for (const [mode, length] of modeText) if (length > (modeText.get(writingMode) || 0)) writingMode = mode;
-    if (writingMode !== 'horizontal-tb') document.documentElement.dataset.writingMode = writingMode;
+    if (writingMode !== 'horizontal-tb') html.dataset.writingMode = writingMode;
     for (const section of root.children) if (section.dataset.mode !== writingMode) section.dataset.forcedMode = '';
     // SVG <image> has no complete/naturalWidth; attach load/error now, before any await, so a
     // load that finishes early is not missed. The 20 s cap below still bounds the wait.
@@ -125,7 +145,7 @@
     const loaded = async () => {
       // Trigger layout before reading fonts.ready so newly inserted text requests its fonts.
       root.getBoundingClientRect();
-      await document.fonts.ready;
+      await fonts.ready;
       loadingStage = '圖片';
       // complete + intrinsic dimensions confirm image loading. Page.printToPDF performs
       // decoding for its own render; do not gate it on a screen-presentation decode promise.
@@ -135,11 +155,12 @@
       root.getBoundingClientRect();
     };
     let timer;
-    try { await Promise.race([loaded(), new Promise((_, reject) => { timer = setTimeout(() => reject(new Error(`列印${loadingStage}載入逾時${loadingStage === '圖片' ? `：${imageState()}` : ''}`)), 20000); })]); }
+    const waitMs = RESOURCE_WAIT_MS + Math.floor(dataLength / (1024 * 1024)) * RESOURCE_PER_MIB_MS;
+    try { await Promise.race([loaded(), new Promise((_, reject) => { timer = setTimeout(() => reject(new Error(`列印${loadingStage}載入逾時${loadingStage === '圖片' ? `：${imageState()}` : ''}`)), waitMs); })]); }
     finally { clearTimeout(timer); }
     await send('REFLOW_RENDER_READY', { textLength, images, sections: sections.length });
   } catch (error) {
-    document.getElementById('book').textContent = `PDF 排版失敗：${error.message}`;
+    root.textContent = `PDF 排版失敗：${error.message}`;
     await send('REFLOW_RENDER_READY', { error: error.message }).catch(() => {});
   }
 })();

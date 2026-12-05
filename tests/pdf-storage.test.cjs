@@ -2,13 +2,16 @@ const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const vm = require('node:vm');
+const path = require('node:path');
+// Paths are relative to the repository root, whatever the working directory.
+const read = file => fs.readFileSync(path.join(__dirname, '..', file), 'utf8');
 function setup({ interrupted = false, stalled = false, vanished = false } = {}) {
   let offscreenListener, downloadListener, created = false;
   const tabs = {}, fetched = [];
   let backgroundListener;
   const blobs = new Map(), messages = [], revoked = [], cancelled = [];
   const offscreenChrome = { runtime: { onMessage: { addListener: fn => { offscreenListener = fn; } } } };
-  vm.runInNewContext(fs.readFileSync('extension/pdf-offscreen.js','utf8'), {
+  vm.runInNewContext(read('extension/pdf-offscreen.js'), {
     chrome: offscreenChrome, Map, Blob, Uint8Array, atob,
     URL: { createObjectURL: blob => { blobs.set('blob:extension/pdf',blob); return 'blob:extension/pdf'; }, revokeObjectURL: url => revoked.push(url) },
   });
@@ -25,14 +28,15 @@ function setup({ interrupted = false, stalled = false, vanished = false } = {}) 
       onChanged: { addListener: fn => { downloadListener = fn; }, removeListener: fn => { if(downloadListener === fn)downloadListener = null; } },
       download: (_options, cb) => { cb(7); if (stalled || vanished) return; setTimeout(() => downloadListener?.({ id:7,state:{current:interrupted?'interrupted':'complete'},error:interrupted?{current:'FILE_FAILED'}:undefined }),10); },
       search: (_query, cb) => cb(vanished ? [] : [{ state:'in_progress' }]),
-      cancel: async id => { cancelled.push(id); },
+      // Chrome reports a cancelled download as interrupted (USER_CANCELED).
+      cancel: async id => { cancelled.push(id); setTimeout(() => downloadListener?.({ id, state: { current: 'interrupted' }, error: { current: 'USER_CANCELED' } }), 1); },
     },
     action: { onClicked: { addListener() {} } },
     tabs: { onRemoved: { addListener: fn => { tabs.removed = fn; } }, onUpdated: { addListener: fn => { tabs.updated = fn; } } },
   };
   const ctx = vm.createContext({ chrome, importScripts() {}, Uint8Array, btoa, URL,
     fetch: async url => { fetched.push(url); return { ok: true, status: 200, arrayBuffer: async () => new ArrayBuffer(1), json: async () => ({}) }; }, AbortSignal, setTimeout: (fn, ms) => setTimeout(fn, ms === 300000 ? 20 : ms), clearTimeout, setInterval, clearInterval, Map });
-  vm.runInContext(fs.readFileSync('extension/background.js','utf8'),ctx);
+  vm.runInContext(read('extension/background.js'),ctx);
   // Resolves with the listener's response, or 'no response' when it declines the message.
   const message = (msg, sender) => new Promise(resolve => { if (!backgroundListener(msg, { id: 'test', ...sender }, resolve)) resolve('no response'); });
   return { send: ctx.handlePdfStream, blobs, messages, revoked, tabs, ctx, cancelled, message, fetched, offscreen: (msg, sender, reply) => offscreenListener(msg, sender, reply) };
@@ -108,13 +112,16 @@ test('a stalled download is cancelled on timeout and a vanished record fails at 
   }
 });
 
-test('background proxy only serves https books.com.tw pages and only the endpoints content.js uses', async () => {
+test('background proxy only serves the https reader page and only the endpoints content.js uses', async () => {
   const { message, fetched } = setup();
   const reader = { url: 'https://viewer-ebook.books.com.tw/viewer/epub_v3/?book_uni_id=x', tab: { id: 3 } };
   const image = 'https://streaming-ebook.books.com.tw/book/item/i-001.jpg?checksum=a';
   const info = 'https://appapi-ebook.books.com.tw/V1.7/CMSAPIApp/BookInfo?book_uni_id=%5B%22x%22%5D';
+  // content.js is injected only into the reader page; other books.com.tw pages (the shop) get no proxy.
   for (const sender of [{ url: 'https://evil.example/', tab: { id: 3 } }, { url: 'http://viewer-ebook.books.com.tw/', tab: { id: 3 } },
-    { url: 'https://books.com.tw.evil.example/', tab: { id: 3 } }, { ...reader, id: 'other-extension' }]) {
+    { url: 'https://books.com.tw.evil.example/', tab: { id: 3 } }, { ...reader, id: 'other-extension' },
+    { url: 'https://www.books.com.tw/products/x', tab: { id: 3 } }, { url: 'https://books.com.tw/', tab: { id: 3 } },
+    { url: 'https://streaming-ebook.books.com.tw/', tab: { id: 3 } }]) {
     assert.equal((await message({ type: 'FETCH_IMG', url: image }, sender)).error, '訊息來源無效');
   }
   assert.equal((await message({ type: 'FETCH_IMG', url: 'https://evil.example/i-001.jpg' }, reader)).ok, false);
@@ -144,4 +151,35 @@ test('background proxy fetches streaming-ebook page images whatever their file n
   const images = ['0012.PNG', 'S__123456789.jpg', 'page_0001.jpg', '0013.jpeg'].map(name => `https://streaming-ebook.books.com.tw/book/item/${name}?checksum=a&DownloadToken=t`);
   for (const image of images) assert.equal((await message({ type: 'FETCH_IMG', url: image }, reader)).ok, true);
   assert.deepEqual(fetched, images);
+});
+
+test('stop during the save cancels the download at once and frees the offscreen buffer', async () => {
+  const { send, cancelled, revoked, messages } = setup({ stalled: true });
+  await send({ type: 'PDF_STREAM_START', id: 'stop', bytes: 3, filename: 'book/test.pdf' });
+  await send({ type: 'PDF_STREAM_CHUNK', id: 'stop', index: 0, b64: 'YWJj' });
+  const finishing = send({ type: 'PDF_STREAM_FINISH', id: 'stop' });
+  const outcome = assert.rejects(finishing, /儲存中斷：USER_CANCELED/);
+  await new Promise(resolve => setTimeout(resolve, 5));
+  const started = Date.now();
+  assert.equal((await send({ type: 'PDF_STREAM_ABORT', id: 'stop' })).ok, true);
+  await outcome;
+  assert.ok(Date.now() - started < 1000);
+  assert.deepEqual(cancelled, [7]);
+  assert.deepEqual(revoked, ['blob:extension/pdf']);
+  assert.ok(messages.some(msg => msg.action === 'release' && msg.id === 'stop'));
+  await assert.rejects(send({ type: 'PDF_STREAM_CHUNK', id: 'stop', index: 1, b64: 'YWJj' }), /找不到/);
+});
+
+test('stop that arrives before the download starts keeps it from starting', async () => {
+  const { send, messages, ctx } = setup();
+  await send({ type: 'PDF_STREAM_START', id: 'early', bytes: 3, filename: 'book/test.pdf' });
+  await send({ type: 'PDF_STREAM_CHUNK', id: 'early', index: 0, b64: 'YWJj' });
+  let downloads = 0;
+  const download = ctx.chrome.downloads.download;
+  ctx.chrome.downloads.download = (...args) => { downloads++; return download(...args); };
+  const finishing = send({ type: 'PDF_STREAM_FINISH', id: 'early' });
+  await send({ type: 'PDF_STREAM_ABORT', id: 'early' }); // the offscreen document is still building the Blob
+  await assert.rejects(finishing, /PDF 儲存已停止/);
+  assert.equal(downloads, 0);
+  assert.ok(messages.some(msg => msg.action === 'release' && msg.id === 'early'));
 });

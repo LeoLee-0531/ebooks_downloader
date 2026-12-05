@@ -3,20 +3,21 @@
   "name": "博客來電子書下載工具",
   "version": "1.3.7",
   "description": "在博客來閱讀器將固定版面圖片或重新排版文字 EPUB 下載為 PDF",
-  "minimum_chrome_version": "116",
+  "minimum_chrome_version": "118",
   "permissions": [
     "downloads",
     "offscreen",
     "debugger"
   ],
   "host_permissions": [
-    "*://*.books.com.tw/*"
+    "https://streaming-ebook.books.com.tw/*",
+    "https://appapi-ebook.books.com.tw/*"
   ],
   "background": {
     "service_worker": "background.js"
   },
   "content_security_policy": {
-    "extension_pages": "script-src 'self'; object-src 'self'; img-src data: blob:; font-src data:; media-src 'none'; connect-src https://*.books.com.tw; style-src 'self' 'unsafe-inline'"
+    "extension_pages": "default-src 'none'; script-src 'self'; object-src 'self'; img-src data: blob:; font-src data:; media-src 'none'; connect-src https://streaming-ebook.books.com.tw https://appapi-ebook.books.com.tw; style-src 'self' 'unsafe-inline'"
   },
   "content_scripts": [
     {
@@ -34,7 +35,7 @@
     },
     {
       "matches": [
-        "*://*.books.com.tw/*"
+        "https://viewer-ebook.books.com.tw/viewer/epub_v3/*"
       ],
       "js": [
         "lib/pdf-lib.min.js",
@@ -42,7 +43,7 @@
         "content.js"
       ],
       "run_at": "document_idle",
-      "all_frames": true
+      "all_frames": false
     }
   ],
   "icons": {

@@ -1,5 +1,13 @@
 // Native PDF printing is restricted to our temporary print document, never the reader tab.
 const reflowJobs = new Map();
+// One print job holds the whole text PDF. content.js stops a job before sending more than this many characters
+// of section data (its MAX_REFLOW_DATA); the worker refuses anything beyond it as well.
+const REFLOW_MAX_DATA = 384 * 1024 * 1024;
+const REFLOW_CHUNK_MAX = 256 * 1024;
+// Waits grow with the data: the print page (print.js) must receive, parse and lay out all of it, and Chrome must print it.
+// print.js waits for fonts and images for less than READY: 20 s plus 250 ms per MiB.
+const REFLOW_READY_MS = 60000, REFLOW_PRINT_MS = 60000, REFLOW_COMMAND_MS = 15000, REFLOW_PER_MIB_MS = 500;
+const reflowWait = (base, job) => base + Math.floor(job.chars / (1024 * 1024)) * REFLOW_PER_MIB_MS;
 // A restarted worker has lost its print jobs, so any print document still open is orphaned.
 if (chrome.runtime.getContexts) {
   chrome.runtime.getContexts({ contextTypes: ['TAB'] }).then(contexts => {
@@ -11,11 +19,11 @@ if (chrome.runtime.getContexts) {
     }
   }).catch(() => {});
 }
-async function printCommand(target, method, params = {}) {
+async function printCommand(target, method, params = {}, timeoutMs = REFLOW_COMMAND_MS) {
   let timer;
   try {
     return await Promise.race([chrome.debugger.sendCommand(target, method, params), new Promise((_, reject) => {
-      timer = setTimeout(() => reject(new Error(`Chrome PDF 操作逾時：${method}`)), method === 'Page.printToPDF' ? 60000 : 15000);
+      timer = setTimeout(() => reject(new Error(`Chrome PDF 操作逾時：${method}`)), timeoutMs);
     })]);
   } finally { clearTimeout(timer); }
 }
@@ -33,7 +41,7 @@ async function printReflowJob(job) {
     const ready = new Promise((resolve, reject) => { job.resolveReady = resolve; job.rejectReady = reject; });
     const tab = await chrome.tabs.create({ url: chrome.runtime.getURL(`print.html?id=${encodeURIComponent(job.id)}`), active: false });
     job.tabId = tab.id;
-    const timer = setTimeout(() => job.rejectReady(new Error('文字 PDF 排版逾時')), 60000);
+    const timer = setTimeout(() => job.rejectReady(new Error('文字 PDF 排版逾時')), reflowWait(REFLOW_READY_MS, job));
     let result;
     try { result = await ready; } finally { clearTimeout(timer); }
     if (job.cancelled) throw new Error('文字 PDF 工作已取消');
@@ -51,7 +59,7 @@ async function printReflowJob(job) {
     const printed = await printCommand(job.target, 'Page.printToPDF', {
       printBackground: true, preferCSSPageSize: true, displayHeaderFooter: false,
       transferMode: 'ReturnAsStream', generateTaggedPDF: true,
-    });
+    }, reflowWait(REFLOW_PRINT_MS, job));
     stream = printed.stream;
     if (!stream) throw new Error('Chrome 未提供 PDF 資料串流');
     await ensurePdfDocument();
@@ -90,7 +98,7 @@ async function printReflowJob(job) {
 async function handleReflowMessage(msg, sender) {
   if (msg.type === 'REFLOW_START') {
     if (!sender.tab?.id || !sender.url?.startsWith('https://viewer-ebook.books.com.tw/viewer/epub_v3/') || reflowJobs.has(msg.id) || !msg.filename?.endsWith('.pdf')) throw new Error('文字 PDF 工作參數無效');
-    reflowJobs.set(msg.id, { id: msg.id, owner: sender.tab.id, filename: msg.filename, chunks: [], cancelled: false });
+    reflowJobs.set(msg.id, { id: msg.id, owner: sender.tab.id, filename: msg.filename, chunks: [], chars: 0, cancelled: false });
     return { ok: true };
   }
   const job = reflowJobs.get(msg.id);
@@ -109,8 +117,9 @@ async function handleReflowMessage(msg, sender) {
   }
   if (sender.tab?.id !== job.owner) throw new Error('文字 PDF 工作來源無效');
   if (msg.type === 'REFLOW_APPEND') {
-    if (job.tabId != null || msg.index !== job.chunks.length || typeof msg.data !== 'string' || msg.data.length > 256 * 1024) throw new Error('文字 PDF 分段順序或大小錯誤');
-    job.chunks.push(msg.data); return { ok: true };
+    if (job.tabId != null || msg.index !== job.chunks.length || typeof msg.data !== 'string' || msg.data.length > REFLOW_CHUNK_MAX) throw new Error('文字 PDF 分段順序或大小錯誤');
+    if (job.chars + msg.data.length > REFLOW_MAX_DATA) throw new Error('文字 PDF 資料量超過單一 PDF 上限');
+    job.chunks.push(msg.data); job.chars += msg.data.length; return { ok: true };
   }
   if (msg.type === 'REFLOW_FINISH') {
     if (!job.chunks.length || job.tabId != null) throw new Error('文字 PDF 工作不完整或重複');

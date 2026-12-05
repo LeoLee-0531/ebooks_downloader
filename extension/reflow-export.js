@@ -3,16 +3,18 @@ window.booksExportReflowDocument = async function (doc, notify) {
   'use strict';
   notify = notify || (() => {});
   if (!doc?.body) throw new Error('文字章節尚未載入');
+  // reader-bridge.js budgets EXPORT_MS for this whole call; one resource request gets RESOURCE_MS of it.
+  const EXPORT_MS = 35000, FONTS_READY_MS = 15000, RESOURCE_MS = 12000;
   const controller = new AbortController();
   let rejectExport;
   const expired = new Promise((_, reject) => { rejectExport = reject; });
   const totalTimer = setTimeout(() => {
-    const error = new Error('文字章節匯出逾時（35 秒）');
+    const error = new Error(`文字章節匯出逾時（${EXPORT_MS / 1000} 秒）`);
     controller.abort(error); rejectExport(error);
-  }, 35000);
+  }, EXPORT_MS);
   const execute = async () => {
   const deadline = promise => Promise.race([promise, new Promise((_, reject) => {
-    const timer = setTimeout(() => reject(new Error('章節資源載入逾時')), 15000);
+    const timer = setTimeout(() => reject(new Error('章節資源載入逾時')), FONTS_READY_MS);
     promise.finally(() => clearTimeout(timer)).catch(() => {});
   })]);
   notify('等待目前章節的字型');
@@ -26,7 +28,7 @@ window.booksExportReflowDocument = async function (doc, notify) {
       const request = new AbortController();
       const abort = () => request.abort(controller.signal.reason);
       controller.signal.addEventListener('abort', abort, { once: true });
-      const timer = setTimeout(() => request.abort(new Error('章節資源請求逾時（12 秒）')), 12000);
+      const timer = setTimeout(() => request.abort(new Error(`章節資源請求逾時（${RESOURCE_MS / 1000} 秒）`)), RESOURCE_MS);
       try {
       const response = await fetch(resolved, { credentials: 'include', signal: request.signal });
       if (!response.ok) throw new Error(`章節資源 HTTP ${response.status}`);
@@ -55,7 +57,9 @@ window.booksExportReflowDocument = async function (doc, notify) {
   const properties = ['font-family','font-size','font-weight','font-style','line-height','color','background-color',
     'text-align','text-indent','text-decoration','letter-spacing','word-spacing','white-space','direction','writing-mode',
     'margin-top','margin-bottom','margin-left','margin-right','padding-top','padding-bottom','padding-left','padding-right',
-    'border-top','border-bottom','border-left','border-right','list-style-type','list-style-position','vertical-align','visibility'];
+    'border-top','border-bottom','border-left','border-right','list-style-type','list-style-position','vertical-align','visibility',
+    // 直排: 縱中橫, upright or sideways glyphs, and emphasis marks (longhands: the shorthand has no computed value).
+    'text-combine-upright','text-orientation','text-emphasis-style','text-emphasis-color','text-emphasis-position'];
   // A dark reader theme paints every element light-on-dark, which is unreadable on white paper.
   // Drop only values equal to the theme's inherited colours, so author-specified colours survive.
   const view = doc.defaultView;
@@ -88,13 +92,18 @@ window.booksExportReflowDocument = async function (doc, notify) {
     if ((luminance(ownBackground) != null && ownBackground !== themeBackground) || boxed.has(original.parentElement)) boxed.add(original);
     for (const prop of properties) {
       const value = computed.getPropertyValue(prop);
-      if (darkTheme && prop === 'color' && (value === themeColor || (!boxed.has(original) && (luminance(value) ?? 0) > 160))) continue;
+      // Emphasis marks default to the text colour, so they follow the same rule as the text.
+      if (darkTheme && (prop === 'color' || prop === 'text-emphasis-color') && (value === themeColor || (!boxed.has(original) && (luminance(value) ?? 0) > 160))) continue;
       if (darkTheme && prop === 'background-color' && value === themeBackground) continue;
       copy.style.setProperty(prop, value);
     }
     if (computed.display === 'none') copy.style.display = 'none';
+    // `name` would make an element a named property of the print document (DOM clobbering). An SVG <use>
+    // keeps an href that points inside the document (print.js allows only those).
+    const internalUse = copy.tagName.toLowerCase() === 'use';
     for (const attr of [...copy.attributes]) {
-      if (/^on/i.test(attr.name) || ['href','srcset','formaction','action','contenteditable'].includes(attr.name)) copy.removeAttribute(attr.name);
+      if (attr.name === 'href' && internalUse && attr.value.startsWith('#')) continue;
+      if (/^on/i.test(attr.name) || ['href','srcset','formaction','action','contenteditable','name'].includes(attr.name)) copy.removeAttribute(attr.name);
     }
     if (copy.tagName.toLowerCase() === 'img') {
       const url = original.currentSrc || original.src;

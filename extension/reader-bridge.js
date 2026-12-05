@@ -1,7 +1,17 @@
+// 此檔由 scripts/build.cjs 從 src/ 產生，請勿直接修改：請修改 src/ 後執行 npm run build。
 // Runs in the reader's MAIN world. Only book navigation and page image URLs are exposed.
 function installBooksReaderBridge(pageWindow) {
   'use strict';
   if (pageWindow.top !== pageWindow.self) return;
+  // content.js's readerRequest waits READER_TIMEOUT_MS (READER_EXPORT_TIMEOUT_MS for exportSection); every call
+  // here answers REPLY_MARGIN_MS sooner. reflow-export.js stops one export after EXPORT_MS.
+  const READER_TIMEOUT_MS = 50000, READER_EXPORT_TIMEOUT_MS = 90000, REPLY_MARGIN_MS = 5000;
+  const DISPLAY_MS = READER_TIMEOUT_MS - REPLY_MARGIN_MS; // one display and verification, re-displays included
+  const EXPORT_SECTION_MS = READER_EXPORT_TIMEOUT_MS - REPLY_MARGIN_MS; // export, with at most one re-verification
+  const EXPORT_MS = 35000, ENGINE_MS = 30000; // reflow-export.js's own limit; one rendition.display call
+  // Reader navigation over the page's own reader objects, shared by extension/reader-bridge.js (MAIN world, reached
+  // through postMessage) and the userscript (called directly). Included inside installBooksReaderBridge(pageWindow),
+  // which declares DISPLAY_MS and ENGINE_MS and provides isReflowable() and exportSection(index, progress).
   let navigation = Promise.resolve();
   let navigationFailed = false;
   const pageSections = new Map();
@@ -97,8 +107,8 @@ function installBooksReaderBridge(pageWindow) {
       if (quiet >= 5 && rendition.currentLocation() && views?.length) return;
     }
   }
-  // The whole call ends by `deadline` (readerRequest allows 50 s); the target is re-displayed at most twice.
-  async function display(target, section, expectedPage, deadline = Date.now() + 45000, progress) {
+  // The whole call ends by `deadline`; the target is re-displayed at most twice.
+  async function display(target, section, expectedPage, deadline = Date.now() + DISPLAY_MS, progress) {
     if (navigationFailed) throw new Error('前次閱讀器定位未完成，請重新整理後再試');
     const { rendition } = model();
     const watch = watchResize();
@@ -107,7 +117,7 @@ function installBooksReaderBridge(pageWindow) {
       try {
         await Promise.race([
           Promise.resolve(rendition.display(target)),
-          new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('閱讀器引擎定位逾時')), Math.min(30000, deadline - Date.now())); }),
+          new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('閱讀器引擎定位逾時')), Math.min(ENGINE_MS, deadline - Date.now())); }),
         ]);
       } finally { clearTimeout(timer); }
     }
@@ -134,7 +144,7 @@ function installBooksReaderBridge(pageWindow) {
     try {
       let seen = watch.count, redisplays = 0, t = 0;
       await locate();
-      const reflowable = info().mode === 'reflowable';
+      const reflowable = isReflowable();
       while (t++ < 150 && Date.now() < deadline) {
         const result = verified(reflowable);
         if (result) return result;
@@ -178,31 +188,7 @@ function installBooksReaderBridge(pageWindow) {
       const item = chapter(index);
       return display(item.target, item.section, undefined, undefined, progress);
     }
-    if (operation === 'exportSection') {
-      if (info().mode !== 'reflowable') throw new Error('此書不是重新排版 EPUB');
-      const { book, rendition } = model();
-      const section = book.spine.get(index);
-      if (!section || !info().sections.includes(index)) throw new Error('內容章節索引無效');
-      // A resize during the export replaces the section document: re-verify once, never export a stale
-      // document. 85 s in all (readerRequest allows 90 s); the export itself stops after 35 s.
-      const end = Date.now() + 85000;
-      for (let attempt = 0; ; attempt++) {
-        await display(section.href, index, undefined, Math.min(Date.now() + 45000, end - 35000), progress);
-        if (typeof pageWindow.booksExportReflowDocument !== 'function') throw new Error('文字 EPUB 匯出模組未載入，請更新套件');
-        const doc = documentFor(rendition, index), watch = watchResize();
-        let exported, failure;
-        try { exported = await pageWindow.booksExportReflowDocument(doc, progress); } catch (error) { failure = error; } finally { watch.stop(); }
-        if (!watch.count && documentFor(rendition, index) === doc) {
-          if (failure) throw failure;
-          return { section: index, ...exported };
-        }
-        if (attempt || end - Date.now() < 45000) {
-          navigationFailed = true;
-          throw new Error(`閱讀器在匯出文字時重新排版（section ${index}），已停止以免匯出不完整的內容`);
-        }
-        progress(`閱讀器在匯出時重新排版，重新核對 section ${index}`);
-      }
-    }
+    if (operation === 'exportSection') return exportSection(index, progress);
     if (operation === 'page') {
       const { book } = model();
       let sectionIndex = spineNumbering ? index - 1 : pageSections.get(index);
@@ -218,15 +204,48 @@ function installBooksReaderBridge(pageWindow) {
     }
     throw new Error('不支援的定位操作');
   }
+  // One request at a time, in call order: each starts after the previous one settles.
+  function request(operation, index, progress) {
+    const result = navigation.then(() => run(operation, index, progress));
+    navigation = result.catch(() => {});
+    return result;
+  }
+  // Text EPUB (extension only): a reflowable section is verified by its content, and can be exported.
+  function isReflowable() {
+    return info().mode === 'reflowable';
+  }
+  async function exportSection(index, progress) {
+    if (info().mode !== 'reflowable') throw new Error('此書不是重新排版 EPUB');
+    const { book, rendition } = model();
+    const section = book.spine.get(index);
+    if (!section || !info().sections.includes(index)) throw new Error('內容章節索引無效');
+    // A resize during the export replaces the section document: re-verify once, never export a stale
+    // document. Each attempt leaves EXPORT_MS for the export after its display.
+    const end = Date.now() + EXPORT_SECTION_MS;
+    for (let attempt = 0; ; attempt++) {
+      await display(section.href, index, undefined, Math.min(Date.now() + DISPLAY_MS, end - EXPORT_MS), progress);
+      if (typeof pageWindow.booksExportReflowDocument !== 'function') throw new Error('文字 EPUB 匯出模組未載入，請更新套件');
+      const doc = documentFor(rendition, index), watch = watchResize();
+      let exported, failure;
+      try { exported = await pageWindow.booksExportReflowDocument(doc, progress); } catch (error) { failure = error; } finally { watch.stop(); }
+      if (!watch.count && documentFor(rendition, index) === doc) {
+        if (failure) throw failure;
+        return { section: index, ...exported };
+      }
+      if (attempt || end - Date.now() < DISPLAY_MS) {
+        navigationFailed = true;
+        throw new Error(`閱讀器在匯出文字時重新排版（section ${index}），已停止以免匯出不完整的內容`);
+      }
+      progress(`閱讀器在匯出時重新排版，重新核對 section ${index}`);
+    }
+  }
   pageWindow.addEventListener('message', event => {
     const msg = event.data;
     if (event.source !== pageWindow || event.origin !== pageWindow.location.origin ||
         msg?.source !== 'BOOKS_DOWNLOADER_READER_REQUEST' || typeof msg.id !== 'string') return;
-    const request = navigation.then(() => run(msg.operation, msg.index, detail => pageWindow.postMessage({
+    request(msg.operation, msg.index, detail => pageWindow.postMessage({
       source: 'BOOKS_DOWNLOADER_READER_PROGRESS', id: msg.id, detail,
-    }, pageWindow.location.origin)));
-    navigation = request.catch(() => {});
-    request.then(result => reply({ ok: true, result }), error => reply({ ok: false, error: error.message }));
+    }, pageWindow.location.origin)).then(result => reply({ ok: true, result }), error => reply({ ok: false, error: error.message }));
     function reply(result) {
       pageWindow.postMessage({ source: 'BOOKS_DOWNLOADER_READER_RESPONSE', id: msg.id, ...result }, pageWindow.location.origin);
     }

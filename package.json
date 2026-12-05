@@ -1,0 +1,16 @@
+{
+  "name": "ebooks-downloader",
+  "private": true,
+  "description": "博客來電子書下載工具：Chrome 擴充套件與 Tampermonkey 腳本",
+  "license": "MIT",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "build": "node scripts/build.cjs",
+    "test": "node --test tests/*.cjs",
+    "check": "node scripts/release.cjs check",
+    "lint": "node scripts/release.cjs lint",
+    "zip": "node scripts/release.cjs zip"
+  }
+}

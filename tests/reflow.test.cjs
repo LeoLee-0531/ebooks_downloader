@@ -2,6 +2,9 @@ const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const vm = require('node:vm');
+const path = require('node:path');
+// Paths are relative to the repository root, whatever the working directory.
+const read = file => fs.readFileSync(path.join(__dirname, '..', file), 'utf8');
 const plan = require('../extension/reflow-plan.js');
 const fonts = require('../extension/reflow-fonts.js');
 test('font subsets include only used families and actual Unicode characters',()=>{
@@ -43,7 +46,7 @@ test('missing anchors and reverse chapter order cannot produce overlapping PDFs'
 function setup({ badPdf = false, interrupted = false, renderError = '', slow = false, contexts = null, layout = { result: { type: 'string', value: '' } } } = {}) {
   let ctx, offscreenListener;
   const events = [], blobs = new Map();
-  vm.runInNewContext(fs.readFileSync('extension/pdf-offscreen.js','utf8'), {
+  vm.runInNewContext(read('extension/pdf-offscreen.js'), {
     chrome:{runtime:{onMessage:{addListener:fn=>{offscreenListener=fn;}}}}, Map, Blob,Uint8Array,atob,
     URL:{createObjectURL:blob=>{blobs.set('blob:pdf',blob);return 'blob:pdf';},revokeObjectURL:url=>events.push(['release',url])},
   });
@@ -74,15 +77,16 @@ function setup({ badPdf = false, interrupted = false, renderError = '', slow = f
     },
     downloads:{cancel:async id=>events.push(['cancel',id])},
   };
-  ctx=vm.createContext({chrome,Map,Number,Promise,atob,setTimeout,clearTimeout,encodeURIComponent,
+  const delays=[];
+  ctx=vm.createContext({chrome,Map,Number,Promise,atob,setTimeout:(fn,ms)=>{delays.push(ms);return setTimeout(fn,ms);},clearTimeout,encodeURIComponent,
     ensurePdfDocument:async()=>{},
     pdfDocumentMessage:async msg=>new Promise((resolve,reject)=>offscreenListener({target:'books-pdf-offscreen',...msg},{},r=>r.ok?resolve(r):reject(new Error(r.error)))),
     downloadAndWait:async(options,onId)=>{events.push(['download',options]);onId(7);if(interrupted)throw new Error('PDF 儲存中斷');return 7;},
   });
-  vm.runInContext(fs.readFileSync('extension/reflow-print.js','utf8'),ctx);
+  vm.runInContext(read('extension/reflow-print.js'),ctx);
   const sender={tab:{id:11},url:'https://viewer-ebook.books.com.tw/viewer/epub_v3/?book_uni_id=other_reflowable_normal'};
   const send=msg=>ctx.handleReflowMessage({id:'job',...msg},sender);
-  return {send,events,blobs,ctx,sender};
+  return {send,events,blobs,ctx,sender,delays};
 }
 test('native print attaches only to its own print document and saves a verified PDF', async()=>{
   const {send,events,blobs}=setup();
@@ -148,19 +152,23 @@ function exportDocument(body, { root = {}, fetchable = {}, sheets = [] } = {}) {
   };
   const descendants = node => node.children.flatMap(child => [child, ...descendants(child)]);
   const finish = node => Object.assign(node, {
-    attributes: [], removeAttribute() {}, setAttribute() {}, setAttributeNS() {}, getAttribute: () => null,
+    attributes: node.attributes || [], setAttribute() {}, setAttributeNS() {},
+    removeAttribute(name) { this.attributes = this.attributes.filter(attr => attr.name !== name); },
+    getAttribute(name) { return this.attributes.find(attr => attr.name === name)?.value ?? null; },
     querySelectorAll: selector => selector === '*' ? descendants(node) : descendants(node).filter(n => selector.split(',').includes(n.tagName.toLowerCase())),
     cloneNode() {
       const props = new Map();
       const style = { props, setProperty: (k, v) => props.set(k, v), set display(v) { props.set('display', v); },
         set backgroundImage(v) { props.set('background-image', v); }, set maxWidth(v) {}, set height(v) {} };
-      return finish({ tagName: node.tagName, text: node.text, style, children: node.children.map(child => child.cloneNode()), remove() {} });
+      return finish({ tagName: node.tagName, text: node.text, style, attributes: node.attributes.map(attr => ({ ...attr })),
+        children: node.children.map(child => child.cloneNode()), remove() {} });
     },
     get textContent() { return (node.text || '') + node.children.map(child => child.textContent).join(''); },
     get innerHTML() { return this.textContent; },
   });
   const make = spec => {
-    const node = finish({ tagName: spec.tag || 'p', text: spec.text, computed: spec.computed || {}, children: (spec.children || []).map(make) });
+    const node = finish({ tagName: spec.tag || 'p', text: spec.text, computed: spec.computed || {}, children: (spec.children || []).map(make),
+      attributes: Object.entries(spec.attrs || {}).map(([name, value]) => ({ name, value })) });
     for (const child of node.children) child.parentElement = node;
     return node;
   };
@@ -176,8 +184,8 @@ function exportDocument(body, { root = {}, fetchable = {}, sheets = [] } = {}) {
     fetch: async url => { requested.push(url); return url in fetchable ? { ok: true, blob: async () => new Blob(['x']) } : { ok: false, status: 404 }; },
     FileReader: class { readAsDataURL() { setTimeout(() => { this.result = 'data:image/png;base64,QUJD'; this.onload(); this.onloadend?.(); }); } abort() {} },
   });
-  vm.runInContext(fs.readFileSync('extension/reflow-fonts.js', 'utf8'), ctx);
-  vm.runInContext(fs.readFileSync('extension/reflow-export.js', 'utf8'), ctx);
+  vm.runInContext(read('extension/reflow-fonts.js'), ctx);
+  vm.runInContext(read('extension/reflow-export.js'), ctx);
   return { run: () => window.booksExportReflowDocument(doc), copies: () => copy.querySelectorAll('*'), requested };
 }
 
@@ -256,4 +264,69 @@ test('exporter returns the source root writing mode, restricted to the three all
   assert.equal(await mode('', 'vertical-rl'), 'vertical-rl');
   assert.equal(await mode('sideways-rl'), 'horizontal-tb');
   assert.equal(await mode('vertical-rl; color: red'), 'horizontal-tb');
+});
+
+test('exported copies lose `name` (no named document properties) but keep ids and in-document <use> links', async () => {
+  const { run, copies } = exportDocument({ children: [
+    { tag: 'img', attrs: { name: 'fonts', id: 'fig1', onclick: 'x()' } },
+    { tag: 'use', attrs: { href: '#glyph', name: 'documentElement' } },
+    { tag: 'use', attrs: { href: 'https://evil.example/sprite.svg#glyph' } },
+    { tag: 'a', text: '注', attrs: { href: '#note', id: 'note-ref' } },
+    { tag: 'form', attrs: { name: 'body', action: 'https://evil.example/' } },
+  ] });
+  await run();
+  const kept = copies().map(node => Object.fromEntries(node.attributes.map(attr => [attr.name, attr.value])));
+  assert.deepEqual(kept, [{ id: 'fig1' }, { href: '#glyph' }, {}, { id: 'note-ref' }, {}]);
+});
+
+test('直排 glyph orientation, 縱中橫 and emphasis marks are copied; a dark theme drops light emphasis colours like text', async () => {
+  const vertical = { 'writing-mode': 'vertical-rl', 'text-orientation': 'upright', 'text-combine-upright': 'all',
+    'text-emphasis-style': 'filled sesame', 'text-emphasis-position': 'over right' };
+  const light = exportDocument({ children: [{ tag: 'span', text: '12', computed: { ...vertical, 'text-emphasis-color': 'rgb(200, 0, 0)' } }] });
+  await light.run();
+  const props = light.copies()[0].style.props;
+  for (const [prop, value] of Object.entries({ ...vertical, 'text-emphasis-color': 'rgb(200, 0, 0)' })) assert.equal(props.get(prop), value, prop);
+  const theme = { color: 'rgb(238, 238, 238)', 'background-color': 'rgb(17, 17, 17)' };
+  const dark = exportDocument({ computed: theme, children: [
+    { tag: 'em', text: '重點', computed: { ...theme, 'text-emphasis-style': 'dot', 'text-emphasis-color': 'rgb(238, 238, 238)' } },
+    { tag: 'em', text: '紅點', computed: { ...theme, 'text-emphasis-style': 'dot', 'text-emphasis-color': 'rgb(157, 41, 41)' } },
+  ] });
+  await dark.run();
+  const [themed, authored] = dark.copies().map(node => node.style.props);
+  assert.equal(themed.has('text-emphasis-color'), false);
+  assert.equal(themed.get('text-emphasis-style'), 'dot');
+  assert.equal(authored.get('text-emphasis-color'), 'rgb(157, 41, 41)');
+});
+
+test('the worker refuses section data past the one-PDF limit, the same limit content.js stops at', async () => {
+  const content = read('extension/content.js'), worker = read('extension/reflow-print.js');
+  const limit = source => Function(`return ${source.match(/MAX(?:_REFLOW)?_DATA = ([\d\s*]+)[,;]/)[1]}`)();
+  assert.equal(limit(worker), limit(content));
+  assert.equal(limit(worker), 384 * 1024 * 1024);
+  const { send, events } = setup();
+  await send({ type: 'REFLOW_START', filename: 'book.pdf' });
+  const chunk = 'x'.repeat(256 * 1024);
+  let index = 0;
+  for (; (index + 1) * chunk.length <= limit(worker); index++) await send({ type: 'REFLOW_APPEND', index, data: chunk });
+  await assert.rejects(send({ type: 'REFLOW_APPEND', index, data: 'x' }), /超過單一 PDF 上限/);
+  await assert.rejects(send({ type: 'REFLOW_APPEND', index, data: 'x'.repeat(256 * 1024 + 1) }), /分段順序或大小錯誤/);
+  await send({ type: 'REFLOW_ABORT' });
+  assert.ok(!events.find(e => e[0] === 'create'));
+});
+
+test('layout and printing get more time for more section data', async () => {
+  const { send, events, delays } = setup();
+  await send({ type: 'REFLOW_START', filename: 'book.pdf' });
+  const chunk = 'x'.repeat(256 * 1024);
+  for (let index = 0; index < 16; index++) await send({ type: 'REFLOW_APPEND', index, data: chunk }); // 4 MiB
+  await send({ type: 'REFLOW_FINISH' });
+  assert.ok(delays.includes(60000 + 4 * 500), JSON.stringify(delays)); // layout
+  assert.ok(events.find(e => e[0] === 'Page.printToPDF'));
+  assert.equal(delays.filter(ms => ms === 60000 + 4 * 500).length, 2, JSON.stringify(delays)); // layout and Page.printToPDF
+  assert.ok(delays.includes(15000)); // other DevTools commands keep their fixed limit
+  const small = setup();
+  await small.send({ type: 'REFLOW_START', filename: 'book.pdf' });
+  await small.send({ type: 'REFLOW_APPEND', index: 0, data: '[]' });
+  await small.send({ type: 'REFLOW_FINISH' });
+  assert.equal(small.delays.filter(ms => ms === 60000).length, 2, JSON.stringify(small.delays));
 });

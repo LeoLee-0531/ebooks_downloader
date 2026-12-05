@@ -16,6 +16,7 @@
 // @run-at       document-idle
 // @noframes
 // ==/UserScript==
+// 此檔由 scripts/build.cjs 從 src/ 產生，請勿直接修改：請修改 src/ 後執行 npm run build。
 
 (function () {
   'use strict';
@@ -23,17 +24,23 @@
   // 閱讀器的書頁 iframe 與閱讀器同源，頂層即可讀取其中的圖片；腳本只在頂層執行。
   if (window.top !== window.self) return;
 
+  // pdf-lib（@require）未載入時在此停止，不顯示面板；下載時經 PDFLib.PDFDocument 使用同一物件。
   const { PDFDocument } = PDFLib;
+  const VERSION = '1.3.0'; // the @version above, filled in by scripts/build.cjs
   const XLINK = 'http://www.w3.org/1999/xlink';
   const IMG_RE = /https?:\/\/streaming-ebook\.books\.com\.tw\/[^\s"'<>]+\/(?:i-(\d+)|cover)\.jpg[^\s"'<>]*/;
+  const sleep = ms => new Promise(r => setTimeout(r, ms));
   // Tampermonkey 有 @grant 時，腳本的 window 可能是沙箱物件；閱讀器物件只能經 unsafeWindow 取得。
   const pageWindow = typeof unsafeWindow === 'undefined' ? window : unsafeWindow;
-  const sleep = ms => new Promise(r => setTimeout(r, ms));
   // 比照擴充套件背景程式的白名單：只請求書頁圖片主機與兩個 API 端點。
   const IMAGE_ORIGIN = 'https://streaming-ebook.books.com.tw';
   const API_ORIGIN = 'https://appapi-ebook.books.com.tw';
   const API_PATHS = new Set(['/V1.7/CMSAPIApp/BookInfo', '/V1.7/CMSAPIApp/BookDownLoadURL']);
-  const REFLOW_UNSUPPORTED = '腳本不支援文字 EPUB（重新排版書），請改用 Chrome 擴充套件';
+  // readerRequest waits READER_TIMEOUT_MS; the bridge below ends each call BRIDGE_MARGIN_MS sooner.
+  // 逾時或停止後，橋接端尚未結束的定位仍在佇列中，下一個工作的 `info` 會排在它之後才重設定位狀態。
+  const READER_TIMEOUT_MS = 50000, BRIDGE_MARGIN_MS = 6000;
+  // GM_xmlhttpRequest gives one image IMAGE_REQUEST_MS; boundedRequest waits a little longer for its answer.
+  const IMAGE_REQUEST_MS = 10000, IMAGE_WAIT_MS = IMAGE_REQUEST_MS + 2000, PAGE_BUDGET_MS = 60000;
   function parseUrl(value) {
     try { return new URL(value); } catch (_) { return null; }
   }
@@ -51,9 +58,52 @@
   let resolvedTemplate = null;
 
   // 目錄樹狀態
-  let tocNodes = [];            // [{idx, li, name, indent, level}]
+  let tocNodes = [];
   const tocCollapsed = new Set();
   const tocSelected = new Set();
+
+  // ---------- 圖片與 API 請求（腳本：GM_xmlhttpRequest，比照擴充套件背景程式的白名單）----------
+  function fetchImage(url) {
+    // 比照擴充套件背景程式：只請求 https 書頁圖片主機。
+    if (parseUrl(url)?.origin !== IMAGE_ORIGIN) {
+      return Promise.reject(Object.assign(new Error('圖片網址不在允許範圍'), { status: 0 }));
+    }
+    return new Promise((resolve, reject) => {
+      GM_xmlhttpRequest({
+        method: 'GET', url, responseType: 'arraybuffer',
+        timeout: IMAGE_REQUEST_MS,
+        onload: (r) => r.status === 200 ? resolve(r.response) : reject(Object.assign(new Error(`HTTP ${r.status}`), { status: r.status })),
+        onerror: () => reject(new Error('網路錯誤')),
+        ontimeout: () => reject(new Error('圖片請求逾時')),
+      });
+    });
+  }
+
+  // ---------- API 自動偵測 ----------
+  function gmGet(url) {
+    const target = parseUrl(url);
+    if (target?.origin !== API_ORIGIN || !API_PATHS.has(target.pathname)) return Promise.reject(new Error('request failed'));
+    return new Promise((resolve, reject) => {
+      GM_xmlhttpRequest({
+        method: 'GET', url,
+        headers: { 'Accept': 'application/json' },
+        timeout: 15000,
+        onload: r => {
+          try { resolve(JSON.parse(r.responseText)); }
+          catch (e) { reject(e); }
+        },
+        onerror: () => reject(new Error('request failed')),
+        ontimeout: () => reject(new Error('request failed')),
+      });
+    });
+  }
+
+  // 下載連結會組成圖片網址：只接受 https 書頁圖片主機。
+  function acceptDownloadLink(link) {
+    if (parseUrl(link)?.origin === IMAGE_ORIGIN) return true;
+    debugLog('API_LINK_REJECTED', '下載連結不在允許的圖片主機，已忽略');
+    return false;
+  }
 
   const diagnosticLines = [];
   let taskController = null;
@@ -70,7 +120,7 @@
   function throwIfStopped() {
     if (taskController?.signal.aborted) throw new DOMException('已停止下載', 'AbortError');
   }
-  function boundedRequest(promise, timeoutMs = 12000) {
+  function boundedRequest(promise, timeoutMs = IMAGE_WAIT_MS) {
     const signal = taskController?.signal;
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => finish(reject, new Error(`圖片請求逾時（${Math.ceil(timeoutMs / 1000)} 秒）`)), timeoutMs);
@@ -96,202 +146,8 @@
       document.documentElement.appendChild(a); a.click(); a.remove();
       setTimeout(() => URL.revokeObjectURL(url), 4000);
     });
-    debugLog('READY', '版本 1.3.0');
+    debugLog('READY', `版本 ${VERSION}`);
   }
-
-// Reader navigation over the page's own reader objects (reached through unsafeWindow). Mirrors
-// extension/reader-bridge.js, except that this script calls it directly instead of through postMessage.
-// Returns a function (operation, index) → Promise that runs one request at a time.
-function installBooksReaderBridge(pageWindow) {
-  'use strict';
-  if (pageWindow.top !== pageWindow.self) return null;
-  let navigation = Promise.resolve();
-  let navigationFailed = false;
-  const pageSections = new Map();
-  const offsets = new Set();
-  function model() {
-    const root = pageWindow.jQuery?.epubViewer || pageWindow.$?.epubViewer;
-    const book = root?.serverData?.bookInfo?.book;
-    const rendition = book?.rendition;
-    const panel = root?.children?.panelManager?.children?.panelInfo;
-    if (!book?.spine?.get || !rendition?.display || !panel?.children) {
-      throw new Error('閱讀器定位介面尚未就緒，請等書頁載入後再試');
-    }
-    return { book, rendition, panel };
-  }
-  function chapter(index) {
-    const { book, panel } = model();
-    const data = panel.children[`chapterItem-${index}`]?._chapterData;
-    const target = data?.displayHref || data?.href;
-    const section = target && book.spine.get(target);
-    if (!section || !Number.isInteger(section.index)) throw new Error(`目錄項目 ${index + 1} 沒有可確認的章節目標`);
-    return { index, target, section: section.index, name: data.label };
-  }
-  function toc() {
-    const { panel } = model();
-    return Object.keys(panel.children).filter(k => /^chapterItem-\d+$/.test(k))
-      .map(k => chapter(Number(k.slice('chapterItem-'.length)))).sort((a, b) => a.index - b.index);
-  }
-  function info() {
-    const { book, rendition } = model();
-    const layout = book.package?.metadata?.layout || book.packaging?.metadata?.layout || rendition.settings?.layout;
-    const bookId = new URLSearchParams(pageWindow.location.search || '').get('book_uni_id') || '';
-    const reflowable = layout === 'reflowable' || (layout !== 'pre-paginated' && /_reflowable(?:_|$)/.test(bookId));
-    const sections = book.spine.spineItems?.filter(section => section.linear !== false && section.linear !== 'no').map(section => section.index);
-    return { mode: reflowable ? 'reflowable' : 'fixed', sections: sections || [] };
-  }
-  // `i-N.jpg` / `cover.jpg` books keep the file-name page (cover = 0). A fixed-layout book whose section
-  // images carry no page number is numbered by spine order instead: section S = page S + 1. The choice is
-  // made once per book, at the first verified section showing a non-cover image, and never changes.
-  let spineNumbering = null;
-  function images(rendition, section) {
-    const collection = rendition.views();
-    const views = Array.isArray(collection) ? collection : collection?.all?.();
-    if (!Array.isArray(views)) throw new Error('閱讀器內容視圖介面不相容，已停止定位');
-    const matches = views.filter(view => view.index === section);
-    const list = [];
-    for (const view of matches) {
-      const doc = view.contents?.document || view.document;
-      if (!doc) continue;
-      for (const el of doc.querySelectorAll('img[src], image')) {
-        const url = el.getAttributeNS('http://www.w3.org/1999/xlink', 'href') ||
-          el.getAttribute('href') || el.getAttribute('xlink:href') || el.src || '';
-        const m = url.match(/^https?:\/\/streaming-ebook\.books\.com\.tw\/[^\s"'<>]+\/(?:i-(\d+)|cover)\.jpg(?:[?#]|$)/);
-        if (m) list.push({ page: m[1] == null ? 0 : Number(m[1]), url, numbered: m[1] != null });
-        else if (/^https:\/\/streaming-ebook\.books\.com\.tw\/[^\s"'<>?#]+\.(?:jpe?g|png)(?:[?#]|$)/i.test(url)) list.push({ page: null, url });
-      }
-    }
-    return list;
-  }
-  function pageImages(found, section) {
-    if (spineNumbering == null) {
-      if (found.some(item => item.numbered)) spineNumbering = false;
-      else if (found.some(item => item.page == null)) spineNumbering = true;
-    }
-    if (!spineNumbering) return found.filter(item => item.page != null).map(({ page, url }) => ({ page, url }));
-    const urls = [...new Set(found.map(item => item.url))];
-    if (urls.length > 1) throw new Error(`section ${section} 有 ${urls.length} 張書頁圖片，無法依章節順序編頁`);
-    return urls.map(url => ({ page: section + 1, url }));
-  }
-  const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
-  // A real viewport resize (e.g. Chrome's debugging infobar appearing or leaving) makes the reader
-  // re-lay out at its previous location, dropping a display still in progress. Watched only while needed.
-  function watchResize() {
-    const watch = { count: 0, stop: () => pageWindow.removeEventListener('resize', onResize) };
-    function onResize() { watch.count++; }
-    pageWindow.addEventListener('resize', onResize);
-    return watch;
-  }
-  // Resize events come in ~120 ms bursts and the reader then re-renders by itself for up to ~2.5 s:
-  // wait for 0.5 s without resizes and a rendered view, or 3 s without resizes, at most ~4 s.
-  async function settle(rendition, watch, deadline) {
-    for (let quiet = 0, n = 0; n < 40 && quiet < 30 && Date.now() < deadline; n++) {
-      const count = watch.count;
-      await sleep(100);
-      quiet = watch.count === count ? quiet + 1 : 0;
-      const collection = rendition.views();
-      const views = Array.isArray(collection) ? collection : collection?.all?.();
-      if (quiet >= 5 && rendition.currentLocation() && views?.length) return;
-    }
-  }
-  // The whole call ends within 44 s (readerRequest allows 50 s); the target is re-displayed at most twice.
-  async function display(target, section, expectedPage) {
-    if (navigationFailed) throw new Error('前次閱讀器定位未完成，請重新整理後再試');
-    const { rendition } = model();
-    const watch = watchResize(), deadline = Date.now() + 44000;
-    let timer;
-    async function locate() {
-      try {
-        await Promise.race([
-          Promise.resolve(rendition.display(target)),
-          new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('閱讀器引擎定位逾時')), Math.min(30000, deadline - Date.now())); }),
-        ]);
-      } finally { clearTimeout(timer); }
-    }
-    // Accept only the requested spine section, never a stable old page or a neighbouring spread.
-    function verified() {
-      const location = rendition.currentLocation();
-      const atTarget = location?.start?.index === section || location?.end?.index === section;
-      const list = atTarget ? pageImages(images(rendition, section), section) : [];
-      if (!list.length || (expectedPage != null && !list.some(item => item.page === expectedPage))) return null;
-      if (spineNumbering) return { section, images: list, numbering: 'spine' };
-      for (const item of list) pageSections.set(item.page, section);
-      if (list.length === 1) offsets.add(section - list[0].page);
-      return { section, images: list };
-    }
-    // The reader left the target (another section shown, or no view at all) rather than rendering it slowly.
-    function elsewhere() {
-      const location = rendition.currentLocation();
-      const collection = rendition.views();
-      const views = Array.isArray(collection) ? collection : collection?.all?.();
-      return !views?.length || (location?.start?.index !== section && location?.end?.index !== section);
-    }
-    try {
-      let seen = watch.count, redisplays = 0, t = 0;
-      await locate();
-      while (t++ < 150 && Date.now() < deadline) {
-        const result = verified();
-        if (result) return result;
-        // The reader normally confirms within ~1.5 s. A real resize, or its delayed re-layout ~2 s later
-        // that fires no event, can snap it back to its old section: display the target again (twice at most).
-        const resized = watch.count !== seen;
-        if (redisplays < 2 && (resized || (t > 35 && elsewhere()))) {
-          if (resized) {
-            await settle(rendition, watch, deadline);
-            seen = watch.count;
-            const shown = verified(); // the reader may have re-rendered the target by itself
-            if (shown) return shown;
-          }
-          redisplays++;
-          await locate();
-          t = 0; // fresh wait budget
-        } else await sleep(100);
-      }
-      throw new Error(`閱讀器目標未核對成功（section ${section}${expectedPage == null ? '' : `，第 ${expectedPage} 頁`}）`);
-    } catch (error) {
-      navigationFailed = true;
-      throw error;
-    } finally { clearTimeout(timer); watch.stop(); }
-  }
-  async function run(operation, index) {
-    if (operation === 'toc') return toc();
-    if (operation === 'info') {
-      // Every download/verify job starts with `info`, queued after any earlier navigation settles.
-      navigationFailed = false;
-      return info();
-    }
-    if (operation === 'lastPage') {
-      const section = model().book.spine.last();
-      if (!section || !Number.isInteger(section.index)) throw new Error('閱讀器無法提供書末章節');
-      return display(section.href, section.index);
-    }
-    if (!Number.isInteger(index) || index < 0) throw new Error('定位索引無效');
-    if (operation === 'chapter') {
-      const item = chapter(index);
-      return display(item.target, item.section);
-    }
-    if (operation === 'page') {
-      const { book } = model();
-      let sectionIndex = spineNumbering ? index - 1 : pageSections.get(index);
-      // Fixed-layout books often have one numbered image per section. Verify every candidate
-      // against the requested image number; an offset is never treated as proof of success.
-      if (sectionIndex == null && offsets.size === 1 && pageSections.size >= 2) {
-        sectionIndex = index + [...offsets][0];
-      }
-      if (sectionIndex == null) throw new Error(`第 ${index} 頁尚無可核對的 spine 對應`);
-      const section = sectionIndex >= 0 && book.spine.get(sectionIndex);
-      if (!section) throw new Error(`第 ${index} 頁超出閱讀器章節範圍`);
-      return display(section.href, sectionIndex, index);
-    }
-    throw new Error('不支援的定位操作');
-  }
-  return function request(operation, index) {
-    const result = navigation.then(() => run(operation, index));
-    navigation = result.catch(() => {});
-    return result;
-  };
-}
-const readerBridge = installBooksReaderBridge(pageWindow);
 
   // ---------- URL 工具 ----------
   function buildTemplate(sampleUrl) {
@@ -327,11 +183,228 @@ const readerBridge = installBooksReaderBridge(pageWindow);
     throw new Error('伺服器回傳非 JPEG/PNG 圖片，請重新整理閱讀器後再試');
   }
 
+  // Reader navigation over the page's own reader objects (reached through unsafeWindow): the same code as
+  // extension/reader-bridge.js, except that this script calls it directly instead of through postMessage.
+  // Returns a function (operation, index) → Promise that runs one request at a time.
+  function installBooksReaderBridge(pageWindow) {
+    'use strict';
+    if (pageWindow.top !== pageWindow.self) return null;
+    // The whole call ends BRIDGE_MARGIN_MS before readerRequest gives up; ENGINE_MS bounds one rendition.display call.
+    const DISPLAY_MS = READER_TIMEOUT_MS - BRIDGE_MARGIN_MS, ENGINE_MS = 30000;
+    // Reader navigation over the page's own reader objects, shared by extension/reader-bridge.js (MAIN world, reached
+    // through postMessage) and the userscript (called directly). Included inside installBooksReaderBridge(pageWindow),
+    // which declares DISPLAY_MS and ENGINE_MS and provides isReflowable() and exportSection(index, progress).
+    let navigation = Promise.resolve();
+    let navigationFailed = false;
+    const pageSections = new Map();
+    const offsets = new Set();
+    function model() {
+      const root = pageWindow.jQuery?.epubViewer || pageWindow.$?.epubViewer;
+      const book = root?.serverData?.bookInfo?.book;
+      const rendition = book?.rendition;
+      const panel = root?.children?.panelManager?.children?.panelInfo;
+      if (!book?.spine?.get || !rendition?.display || !panel?.children) {
+        throw new Error('閱讀器定位介面尚未就緒，請等書頁載入後再試');
+      }
+      return { book, rendition, panel };
+    }
+    function chapter(index) {
+      const { book, panel } = model();
+      const data = panel.children[`chapterItem-${index}`]?._chapterData;
+      const target = data?.displayHref || data?.href;
+      const section = target && book.spine.get(target);
+      if (!section || !Number.isInteger(section.index)) throw new Error(`目錄項目 ${index + 1} 沒有可確認的章節目標`);
+      return { index, target, section: section.index, name: data.label };
+    }
+    function toc() {
+      const { panel } = model();
+      return Object.keys(panel.children).filter(k => /^chapterItem-\d+$/.test(k))
+        .map(k => chapter(Number(k.slice('chapterItem-'.length)))).sort((a, b) => a.index - b.index);
+    }
+    function info() {
+      const { book, rendition } = model();
+      const layout = book.package?.metadata?.layout || book.packaging?.metadata?.layout || rendition.settings?.layout;
+      const bookId = new URLSearchParams(pageWindow.location.search || '').get('book_uni_id') || '';
+      const reflowable = layout === 'reflowable' || (layout !== 'pre-paginated' && /_reflowable(?:_|$)/.test(bookId));
+      const sections = book.spine.spineItems?.filter(section => section.linear !== false && section.linear !== 'no').map(section => section.index);
+      return { mode: reflowable ? 'reflowable' : 'fixed', sections: sections || [] };
+    }
+    function documentFor(rendition, section) {
+      const collection = rendition.views();
+      const views = Array.isArray(collection) ? collection : collection?.all?.();
+      const view = views?.find(view => view.index === section);
+      return view?.contents?.document || view?.document;
+    }
+    // `i-N.jpg` / `cover.jpg` books keep the file-name page (cover = 0). A fixed-layout book whose section
+    // images carry no page number is numbered by spine order instead: section S = page S + 1. The choice is
+    // made once per book, at the first verified section showing a non-cover image, and never changes.
+    let spineNumbering = null;
+    function images(rendition, section) {
+      const collection = rendition.views();
+      const views = Array.isArray(collection) ? collection : collection?.all?.();
+      if (!Array.isArray(views)) throw new Error('閱讀器內容視圖介面不相容，已停止定位');
+      const matches = views.filter(view => view.index === section);
+      const list = [];
+      for (const view of matches) {
+        const doc = view.contents?.document || view.document;
+        if (!doc) continue;
+        for (const el of doc.querySelectorAll('img[src], image')) {
+          const url = el.getAttributeNS('http://www.w3.org/1999/xlink', 'href') ||
+            el.getAttribute('href') || el.getAttribute('xlink:href') || el.src || '';
+          const m = url.match(/^https?:\/\/streaming-ebook\.books\.com\.tw\/[^\s"'<>]+\/(?:i-(\d+)|cover)\.jpg(?:[?#]|$)/);
+          if (m) list.push({ page: m[1] == null ? 0 : Number(m[1]), url, numbered: m[1] != null });
+          else if (/^https:\/\/streaming-ebook\.books\.com\.tw\/[^\s"'<>?#]+\.(?:jpe?g|png)(?:[?#]|$)/i.test(url)) list.push({ page: null, url });
+        }
+      }
+      return list;
+    }
+    function pageImages(found, section, reflowable) {
+      if (!reflowable && spineNumbering == null) {
+        if (found.some(item => item.numbered)) spineNumbering = false;
+        else if (found.some(item => item.page == null)) spineNumbering = true;
+      }
+      if (reflowable || !spineNumbering) return found.filter(item => item.page != null).map(({ page, url }) => ({ page, url }));
+      const urls = [...new Set(found.map(item => item.url))];
+      if (urls.length > 1) throw new Error(`section ${section} 有 ${urls.length} 張書頁圖片，無法依章節順序編頁`);
+      return urls.map(url => ({ page: section + 1, url }));
+    }
+    const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+    // A real viewport resize (e.g. Chrome's debugging infobar appearing or leaving) makes the reader
+    // re-lay out at its previous location, dropping a display still in progress. Watched only while needed.
+    function watchResize() {
+      const watch = { count: 0, stop: () => pageWindow.removeEventListener('resize', onResize) };
+      function onResize() { watch.count++; }
+      pageWindow.addEventListener('resize', onResize);
+      return watch;
+    }
+    // Resize events come in ~120 ms bursts and the reader then re-renders by itself for up to ~2.5 s:
+    // wait for 0.5 s without resizes and a rendered view, or 3 s without resizes, at most ~4 s.
+    async function settle(rendition, watch, deadline) {
+      for (let quiet = 0, n = 0; n < 40 && quiet < 30 && Date.now() < deadline; n++) {
+        const count = watch.count;
+        await sleep(100);
+        quiet = watch.count === count ? quiet + 1 : 0;
+        const collection = rendition.views();
+        const views = Array.isArray(collection) ? collection : collection?.all?.();
+        if (quiet >= 5 && rendition.currentLocation() && views?.length) return;
+      }
+    }
+    // The whole call ends by `deadline`; the target is re-displayed at most twice.
+    async function display(target, section, expectedPage, deadline = Date.now() + DISPLAY_MS, progress) {
+      if (navigationFailed) throw new Error('前次閱讀器定位未完成，請重新整理後再試');
+      const { rendition } = model();
+      const watch = watchResize();
+      let timer;
+      async function locate() {
+        try {
+          await Promise.race([
+            Promise.resolve(rendition.display(target)),
+            new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('閱讀器引擎定位逾時')), Math.min(ENGINE_MS, deadline - Date.now())); }),
+          ]);
+        } finally { clearTimeout(timer); }
+      }
+      // Accept only the requested spine section, never a stable old page or a neighbouring spread.
+      function verified(reflowable) {
+        const location = rendition.currentLocation();
+        const atTarget = location?.start?.index === section || location?.end?.index === section;
+        const list = atTarget ? pageImages(images(rendition, section), section, reflowable) : [];
+        const doc = atTarget && reflowable ? documentFor(rendition, section) : null;
+        const hasContent = doc?.body && (doc.body.textContent.trim() || doc.body.querySelector('img,svg'));
+        if (!(list.length || hasContent) || (expectedPage != null && !list.some(item => item.page === expectedPage))) return null;
+        if (!reflowable && spineNumbering) return { section, images: list, numbering: 'spine' };
+        for (const item of list) pageSections.set(item.page, section);
+        if (list.length === 1) offsets.add(section - list[0].page);
+        return { section, images: list };
+      }
+      // The reader left the target (another section shown, or no view at all) rather than rendering it slowly.
+      function elsewhere() {
+        const location = rendition.currentLocation();
+        const collection = rendition.views();
+        const views = Array.isArray(collection) ? collection : collection?.all?.();
+        return !views?.length || (location?.start?.index !== section && location?.end?.index !== section);
+      }
+      try {
+        let seen = watch.count, redisplays = 0, t = 0;
+        await locate();
+        const reflowable = isReflowable();
+        while (t++ < 150 && Date.now() < deadline) {
+          const result = verified(reflowable);
+          if (result) return result;
+          // The reader normally confirms within ~1.5 s. A real resize, or its delayed re-layout ~2 s later
+          // that fires no event, can snap it back to its old section: display the target again (twice at most).
+          const resized = watch.count !== seen;
+          if (redisplays < 2 && (resized || (t > 35 && elsewhere()))) {
+            if (resized) {
+              await settle(rendition, watch, deadline);
+              seen = watch.count;
+              const shown = verified(reflowable); // the reader may have re-rendered the target by itself
+              if (shown) return shown;
+            }
+            redisplays++;
+            progress?.(resized ? `視窗尺寸改變，閱讀器重新排版後重新定位 section ${section}（第 ${redisplays} 次）`
+              : `閱讀器未停在目標章節，重新定位 section ${section}（第 ${redisplays} 次）`);
+            await locate();
+            t = 0; // fresh wait budget
+          } else await sleep(100);
+        }
+        throw new Error(`閱讀器目標未核對成功（section ${section}${expectedPage == null ? '' : `，第 ${expectedPage} 頁`}）`);
+      } catch (error) {
+        navigationFailed = true;
+        throw error;
+      } finally { clearTimeout(timer); watch.stop(); }
+    }
+    async function run(operation, index, progress) {
+      if (operation === 'toc') return toc();
+      if (operation === 'info') {
+        // Every download/verify job starts with `info`, queued after any earlier navigation settles.
+        navigationFailed = false;
+        return info();
+      }
+      if (operation === 'lastPage') {
+        const section = model().book.spine.last();
+        if (!section || !Number.isInteger(section.index)) throw new Error('閱讀器無法提供書末章節');
+        return display(section.href, section.index, undefined, undefined, progress);
+      }
+      if (!Number.isInteger(index) || index < 0) throw new Error('定位索引無效');
+      if (operation === 'chapter') {
+        const item = chapter(index);
+        return display(item.target, item.section, undefined, undefined, progress);
+      }
+      if (operation === 'exportSection') return exportSection(index, progress);
+      if (operation === 'page') {
+        const { book } = model();
+        let sectionIndex = spineNumbering ? index - 1 : pageSections.get(index);
+        // Fixed-layout books often have one numbered image per section. Verify every candidate
+        // against the requested image number; an offset is never treated as proof of success.
+        if (sectionIndex == null && offsets.size === 1 && pageSections.size >= 2) {
+          sectionIndex = index + [...offsets][0];
+        }
+        if (sectionIndex == null) throw new Error(`第 ${index} 頁尚無可核對的 spine 對應`);
+        const section = sectionIndex >= 0 && book.spine.get(sectionIndex);
+        if (!section) throw new Error(`第 ${index} 頁超出閱讀器章節範圍`);
+        return display(section.href, sectionIndex, index, undefined, progress);
+      }
+      throw new Error('不支援的定位操作');
+    }
+    // One request at a time, in call order: each starts after the previous one settles.
+    function request(operation, index, progress) {
+      const result = navigation.then(() => run(operation, index, progress));
+      navigation = result.catch(() => {});
+      return result;
+    }
+    // 腳本不支援文字 EPUB：只以書頁圖片核對，`exportSection` 與其他未知操作一樣拒絕。
+    function isReflowable() {
+      return false;
+    }
+    function exportSection() {
+      throw new Error('不支援的定位操作');
+    }
+    return request;
+  }
+  const readerBridge = installBooksReaderBridge(pageWindow);
+
   // 有 checksum 的網址由閱讀器逐頁授權，不可替換頁碼沿用。
   // 橋接與呼叫端在同一個腳本內，直接呼叫，不經 postMessage（沙箱的 window 與頁面 window 可能不是同一物件）。
-  // 逾時須長於橋接端單次定位與核對的上限 44 秒；逾時或停止後，橋接端尚未結束的定位仍在佇列中，
-  // 下一個工作的 `info` 會排在它之後才重設定位狀態。
-  const READER_TIMEOUT_MS = 50000;
   function readerRequest(operation, index) {
     throwIfStopped();
     const label = `${operation}${index == null ? '' : ` ${index}`}`;
@@ -400,14 +473,14 @@ const readerBridge = installBooksReaderBridge(pageWindow);
     const candidates = [...new Set(urls.filter(Boolean))];
     for (const url of candidates) {
       throwIfStopped();
-      if (Date.now() - pageStarted >= 60000) throw new Error('單頁嘗試超過 60 秒，請匯出診斷紀錄');
+      if (Date.now() - pageStarted >= PAGE_BUDGET_MS) throw new Error(`單頁嘗試超過 ${PAGE_BUDGET_MS / 1000} 秒，請匯出診斷紀錄`);
       const started = Date.now();
       const label = `第 ${page} 頁，候選 ${++attempt}/${candidates.length}`;
       setStatus(`請求中：${label}`);
       debugLog('REQUEST', `${label}，${new URL(url).pathname.split('/').pop()}`);
       const heartbeat = setInterval(() => debugLog('WAIT', `${label}，已等待 ${Date.now() - started} ms`), 5000);
       try {
-        const bytes = await boundedRequest(fetchImage(url), Math.min(12000, 60000 - (Date.now() - pageStarted)));
+        const bytes = await boundedRequest(fetchImage(url), Math.min(IMAGE_WAIT_MS, PAGE_BUDGET_MS - (Date.now() - pageStarted)));
         debugLog('RESPONSE', `${label}，${Date.now() - started} ms，${bytes.byteLength} bytes`);
         const format = imageFormat(bytes);
         debugLog('FORMAT', `${label}，${format}`);
@@ -416,7 +489,7 @@ const readerBridge = installBooksReaderBridge(pageWindow);
         return bytes;
       } catch (e) {
         debugLog('REQUEST_FAILED', `${label}，${Date.now() - started} ms，${e.message}`);
-        if (e.name === 'AbortError' || e.name === 'ReaderNavigationError' || /extension context invalidated/i.test(e.message)) throw e;
+        if (e.name === 'AbortError' || e.name === 'ReaderNavigationError' || e.name === 'PdfStorageError' || /extension context invalidated/i.test(e.message)) throw e;
         if (e.status === 404) notFound++;
         lastError = e;
       } finally { clearInterval(heartbeat); }
@@ -457,7 +530,7 @@ const readerBridge = installBooksReaderBridge(pageWindow);
   }
 
   // 書頁圖片在閱讀器同源的 iframe 內：scanDoc 逐層讀取；頂層的 performance 紀錄補充其他已載入的網址。
-  // 不改寫頁面的 fetch／XMLHttpRequest。
+  // 不改寫頁面的 fetch／XMLHttpRequest。pageWindow 由平台提供（擴充套件：window；腳本：unsafeWindow）。
   function scanAll() {
     scanDoc(document);
     try { pageWindow.performance.getEntriesByType('resource').forEach(e => addUrl(e.name)); } catch (_) {}
@@ -467,26 +540,9 @@ const readerBridge = installBooksReaderBridge(pageWindow);
     childList: true, subtree: true,
     attributes: true, attributeFilter: ['src', 'href', 'xlink:href'],
   });
-
   setInterval(scanAll, 1000);
 
-  // ---------- 下載工具 ----------
-  function fetchImage(url) {
-    // 比照擴充套件背景程式：只請求 https 書頁圖片主機。
-    if (parseUrl(url)?.origin !== IMAGE_ORIGIN) {
-      return Promise.reject(Object.assign(new Error('圖片網址不在允許範圍'), { status: 0 }));
-    }
-    return new Promise((resolve, reject) => {
-      GM_xmlhttpRequest({
-        method: 'GET', url, responseType: 'arraybuffer',
-        timeout: 10000,
-        onload: (r) => r.status === 200 ? resolve(r.response) : reject(Object.assign(new Error(`HTTP ${r.status}`), { status: r.status })),
-        onerror: () => reject(new Error('網路錯誤')),
-        ontimeout: () => reject(new Error('圖片請求逾時')),
-      });
-    });
-  }
-
+  // ---------- 存檔（腳本：GM_download，未確認時退回瀏覽器下載連結）----------
   // 等 GM_download 回報結果才算存檔完成；blob URL 在結束後才撤銷。
   // 回傳 'saved'（Tampermonkey 回報完成）或 'unconfirmed'（改用 <a download>，無法得知是否存檔成功）；
   // 使用者按停止時以 AbortError 拒絕。
@@ -499,7 +555,8 @@ const readerBridge = installBooksReaderBridge(pageWindow);
   let saveHintShown = false;
   let gmDownloadStalled = false;
   function resetSaveState() { saveHintShown = false; gmDownloadStalled = false; }
-  function downloadPdf(bytes, filename) {
+  function downloadPdf(bytes, filename, shortName) {
+    setStatus(`儲存 PDF：${shortName}`);
     const url = URL.createObjectURL(new Blob([bytes], { type: 'application/pdf' }));
     const flat = filename.replace(/\//g, '_');
     const shown = filename.split('/').pop().replace(/\.pdf$/i, '');
@@ -598,26 +655,10 @@ const readerBridge = installBooksReaderBridge(pageWindow);
     setTimeout(() => URL.revokeObjectURL(url), 60000);
   }
 
-  // ---------- API 自動偵測 ----------
-  function gmGet(url) {
-    const target = parseUrl(url);
-    if (target?.origin !== API_ORIGIN || !API_PATHS.has(target.pathname)) return Promise.reject(new Error('request failed'));
-    return new Promise((resolve, reject) => {
-      GM_xmlhttpRequest({
-        method: 'GET', url,
-        headers: { 'Accept': 'application/json' },
-        timeout: 15000,
-        onload: r => {
-          try { resolve(JSON.parse(r.responseText)); }
-          catch (e) { reject(e); }
-        },
-        onerror: () => reject(new Error('request failed')),
-        ontimeout: () => reject(new Error('request failed')),
-      });
-    });
-  }
+  // 存檔結果的用語（downloadChapters）；downloadPdf 回傳 'unconfirmed' 時另有說明。
+  const PDF_SAVED_TEXT = '已儲存 PDF', PDF_FAILED_TEXT = 'PDF 產生或儲存失敗';
 
-  // 找目錄清單 <ul id="UiObj-panel-chapter-list">（含 iframe）
+  // ---------- 目錄偵測 ----------
   function findChapterListUl(doc = document) {
     try {
       const ul = doc.getElementById('UiObj-panel-chapter-list');
@@ -638,8 +679,6 @@ const readerBridge = installBooksReaderBridge(pageWindow);
     return Number.isFinite(cs) ? cs : 0;
   }
 
-  // 逐章點擊，偵測每章起始頁（預設只取母章節，即縮排最小者）
-  // ---------- 目錄樹：載入、渲染、折疊、選取、下載 ----------
   // 單一路徑元件：移除路徑與控制字元、前後的點與空白，截斷時不拆開代理對，並避開 Windows 保留名稱。
   // ~、Cc（含 C1）、Cf（零寬字元、軟連字號、方向控制、BOM 等）與非字元碼位也移除：依 Chromium
   // IsFilenameLegal 的原始碼記憶推論 chrome.downloads 會以 "Invalid filename" 拒絕，未在瀏覽器實測。
@@ -650,7 +689,6 @@ const readerBridge = installBooksReaderBridge(pageWindow);
     return /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\..*)?$/i.test(name) ? `_${name}` : name;
   }
 
-  // 載入目錄結構（即時，不點擊）
   function loadTocTree() {
     const ul = findChapterListUl();
     if (!ul) throw new Error('找不到閱讀器目錄，書本可能尚未載入完成');
@@ -669,7 +707,6 @@ const readerBridge = installBooksReaderBridge(pageWindow);
     renderTocTree();
   }
 
-  // 節點的完整路徑（祖先鏈 + 自己），各層分別 sanitize，以 / 連接
   function nodePath(i) {
     const chain = [tocNodes[i].name];
     let ind = tocNodes[i].indent;
@@ -682,7 +719,6 @@ const readerBridge = installBooksReaderBridge(pageWindow);
     return chain.map(sanitizeName).join('/');
   }
 
-  // 某節點子樹的結束索引（第一個同層或更高層的後續節點）
   function subtreeEnd(i) {
     const ind = tocNodes[i].indent;
     let j = i + 1;
@@ -720,7 +756,6 @@ const readerBridge = installBooksReaderBridge(pageWindow);
         });
       }
 
-      // 自訂 checkbox：label 包 input + 視覺方塊
       const cbWrap = document.createElement('label');
       cbWrap.className = 'bk-check';
       const cb = document.createElement('input');
@@ -751,7 +786,6 @@ const readerBridge = installBooksReaderBridge(pageWindow);
     if (el) el.textContent = tocSelected.size;
   }
 
-  // 點擊指定索引清單，偵測各自起始頁
   async function detectPagesForIndices(indices, onProgress) {
     const targets = await readerRequest('toc');
     if (targets.length !== tocNodes.length || targets.some((target, i) => target.index !== i)) {
@@ -800,15 +834,12 @@ const readerBridge = installBooksReaderBridge(pageWindow);
     return lastPage;
   }
 
-  // 每個工作都先送 `info`：讓閱讀器端清除前一次的定位失敗狀態，並拒絕腳本不支援的文字 EPUB。
-  async function readerFixedLayout() {
-    const info = await readerRequest('info');
-    if (info.mode === 'reflowable') throw new Error(REFLOW_UNSUPPORTED);
-    return info;
-  }
-
+  // ---------- 下載工作：整本、手動頁碼、目錄章節 ----------
+  // 每個工作都先送 `info`：閱讀器端藉此清除前一次的定位失敗狀態。文字 EPUB（reflowable）交給各平台的
+  // downloadReflowBook／downloadReflowToc／REFLOW_MANUAL_UNSUPPORTED（擴充套件支援，腳本拒絕）。
   async function downloadWholeBook(title, endVal) {
-    await readerFixedLayout();
+    const info = await readerRequest('info');
+    if (info.mode === 'reflowable') return downloadReflowBook(title, endVal, info);
     let end = endVal ? parseInt(endVal, 10) : NaN;
     let lastPage;
     if (!hasPageSignatures() && (isNaN(end) || !templateCandidates().length)) {
@@ -824,15 +855,53 @@ const readerBridge = installBooksReaderBridge(pageWindow);
       if (isNaN(end)) end = lastPage;
       else if (end > lastPage) throw new Error(`結束頁超過書末（第 ${lastPage} 頁）`);
     } else if (isNaN(end) && lastPage != null) end = lastPage;
-    return downloadChapters([{ name: title, start: 1, end }], title, '');  // 整本：單檔，不建資料夾
+    return downloadChapters([{ name: title, start: 1, end }], title, '');
   }
 
-  // 下載所有勾選的節點（延後偵測頁碼）
+  async function downloadManualChapters(chapters, skippedNote = '') {
+    try {
+      if ((await readerRequest('info')).mode === 'reflowable') throw new Error(REFLOW_MANUAL_UNSUPPORTED);
+      if (chapters.length && (hasPageSignatures() || !templateCandidates().length)) await seedReaderPages();
+      // 手動輸入的名稱是單一檔名，/ 不代表資料夾。
+      return await downloadChapters(chapters.map(ch => ({ ...ch, name: sanitizeName(ch.name) })));
+    } finally {
+      // 略過的列在工作結束時再列出。
+      if (skippedNote) appendLog(skippedNote, 'bk-err');
+    }
+  }
+
+  // 手動頁碼列：完全空白的列忽略；缺頁碼或範圍顛倒的列標示錯誤並略過，其餘照常下載。
+  function classifyManualRows(rows) {
+    const chapters = [], invalid = [];
+    rows.forEach(({ name, start, end }, i) => {
+      if (!name && !start && !end) return;
+      const s = parseInt(start, 10), e = parseInt(end, 10);
+      const [reason, fields] = isNaN(s) && isNaN(e) ? ['請填起始與結束頁', ['start', 'end']]
+        : isNaN(e) ? ['請填結束頁', ['end']] : isNaN(s) ? ['請填起始頁', ['start']]
+        : e < s ? ['結束頁不可小於起始頁', ['start', 'end']] : ['', []];
+      if (reason) invalid.push({ index: i, reason, fields });
+      else chapters.push({ name: name || `chapter${i + 1}`, start: s, end: e });
+    });
+    return { chapters, invalid };
+  }
+
+  // ready 為 false 時沒有可下載的列：顯示原因，不啟動下載工作。
+  function planManualRows(rows) {
+    const { chapters, invalid } = classifyManualRows(rows);
+    const note = invalid.length
+      ? `已略過 ${invalid.length} 列：${invalid.map(row => `第 ${row.index + 1} 列（${row.reason}）`).join('、')}` : '';
+    if (chapters.length) return { ready: true, chapters, invalid, note };
+    const log = document.getElementById('bk-log');
+    if (log && !taskController) log.innerHTML = '';
+    appendLog(note ? `沒有可下載的章節，${note}` : '請填寫至少一個章節的起始與結束頁。', 'bk-err');
+    return { ready: false, chapters, invalid, note };
+  }
+
   async function downloadSelectedToc(onProgress, verifyOnly = false) {
     const sel = [...tocSelected].sort((a, b) => a - b);
     if (sel.length === 0) throw new Error('尚未勾選任何章節');
-    await readerFixedLayout();
-    // 需要頁碼的索引：每個選取節點 + 其子樹邊界節點
+    const readerInfo = await readerRequest('info');
+    if (readerInfo.mode === 'reflowable') return downloadReflowToc(sel, readerInfo, onProgress, verifyOnly);
     const need = new Set();
     sel.forEach(i => { need.add(i); const e = subtreeEnd(i); if (e < tocNodes.length) need.add(e); });
     const pages = await detectPagesForIndices([...need].sort((a, b) => a - b), onProgress);
@@ -843,7 +912,6 @@ const readerBridge = installBooksReaderBridge(pageWindow);
       // 下一個目錄項目與本項同頁起始時，本項只含該頁；順序顛倒（下一項更早）仍視為錯誤。
       const next = pages.get(e);
       const endPage = e < tocNodes.length ? (next === start ? start : next - 1) : pages.get(tocNodes.length);
-      // name 帶完整層級路徑 → 下載時形成 書名/祖先.../章節.pdf
       return { name: nodePath(i), start, end: endPage };
     }).filter(c => Number.isFinite(c.start));
 
@@ -859,12 +927,26 @@ const readerBridge = installBooksReaderBridge(pageWindow);
     await downloadChapters(chapters);
   }
 
+  // ---------- 文字 EPUB：腳本不支援（列印分頁需要擴充套件才有的 debugger 權限）----------
+  const REFLOW_UNSUPPORTED = '腳本不支援文字 EPUB（重新排版書），請改用 Chrome 擴充套件';
+  const REFLOW_MANUAL_UNSUPPORTED = REFLOW_UNSUPPORTED;
+  // 每個工作都先送 `info`：讓閱讀器端清除前一次的定位失敗狀態，並拒絕腳本不支援的文字 EPUB。
+  function requireSupportedBook(info) {
+    if (info.mode === 'reflowable') throw new Error(REFLOW_UNSUPPORTED);
+    return info;
+  }
+  function downloadReflowBook() {
+    throw new Error(REFLOW_UNSUPPORTED);
+  }
+  function downloadReflowToc() {
+    throw new Error(REFLOW_UNSUPPORTED);
+  }
+
   async function fetchBookMeta() {
     const params = new URLSearchParams(window.location.search);
     const bookId = params.get('book_uni_id');
     if (!bookId) return;
 
-    // 書名 + 讀取進度估算
     try {
       const data = await gmGet(
         `https://appapi-ebook.books.com.tw/V1.7/CMSAPIApp/BookInfo?book_uni_id=${encodeURIComponent(JSON.stringify([bookId]))}`
@@ -873,17 +955,13 @@ const readerBridge = installBooksReaderBridge(pageWindow);
       if (info?.c_title) { apiBookTitle = info.c_title; setUI('bk-whole-title', info.c_title); }
     } catch (_) {}
 
-    // 下載連結與 Token
     try {
       const data = await gmGet(
         `https://appapi-ebook.books.com.tw/V1.7/CMSAPIApp/BookDownLoadURL?book_uni_id=${encodeURIComponent(bookId)}&t=${Date.now()}`
       );
-      if (data.download_link && data.download_token) {
-        // 下載連結會組成圖片網址：只接受 https 書頁圖片主機。
-        if (parseUrl(data.download_link)?.origin === IMAGE_ORIGIN) {
-          apiLink = data.download_link;
-          apiToken = data.download_token;
-        } else debugLog('API_LINK_REJECTED', '下載連結不在允許的圖片主機，已忽略');
+      if (data.download_link && data.download_token && acceptDownloadLink(data.download_link)) {
+        apiLink = data.download_link;
+        apiToken = data.download_token;
       }
     } catch (_) {}
   }
@@ -895,13 +973,12 @@ const readerBridge = installBooksReaderBridge(pageWindow);
 
   // ---------- UI（只在 top frame）----------
 
-  // ---------- 圖示（Lucide 風格 inline SVG）----------
+  // ---------- 圖示 ----------
   function icon(name, size = 20) {
     const paths = {
       book: '<path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/>',
       close: '<path d="M18 6 6 18"/><path d="m6 6 12 12"/>',
       check: '<path d="M20 6 9 17l-5-5"/>',
-      list: '<path d="M8 6h13"/><path d="M8 12h13"/><path d="M8 18h13"/><path d="M3 6h.01"/><path d="M3 12h.01"/><path d="M3 18h.01"/>',
       download: '<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="m7 10 5 5 5-5"/><path d="M12 15V3"/>',
       chevronRight: '<path d="m9 18 6-6-6-6"/>',
       chevronDown: '<path d="m6 9 6 6 6-6"/>',
@@ -931,7 +1008,7 @@ const readerBridge = installBooksReaderBridge(pageWindow);
     const bar = document.getElementById('bk-bar');
     const wrap = document.getElementById('bk-progress');
     if (!bar) return;
-    if (ratio == null) {            // 不定量：動畫條
+    if (ratio == null) {
       if (wrap) wrap.classList.add('bk-indet');
       bar.style.width = '40%';
     } else {
@@ -940,7 +1017,6 @@ const readerBridge = installBooksReaderBridge(pageWindow);
     }
   }
 
-  // 執行下載流程：隱藏觸發按鈕 → 顯示進度 → 完成後復原
   async function withProgress(btn, fn) {
     if (taskController) { appendLog('下載進行中，請先停止目前工作。', 'bk-err'); return; }
     taskController = new AbortController();
@@ -948,7 +1024,7 @@ const readerBridge = installBooksReaderBridge(pageWindow);
     // 每個工作都從空白紀錄開始，失敗時只顯示本次工作的訊息。
     const log = document.getElementById('bk-log');
     if (log) log.innerHTML = '';
-    debugLog('START', '版本 1.3.0');
+    debugLog('START', `版本 ${VERSION}`);
     resetSaveState();
     const stopBtn = document.getElementById('bk-stop');
     if (stopBtn) stopBtn.disabled = false;
@@ -994,7 +1070,7 @@ const readerBridge = installBooksReaderBridge(pageWindow);
     const MAX_MISS = 2;
     let done = 0;
     let okCount = 0;
-    let unconfirmed = 0;
+    let unconfirmed = 0; // 只有腳本的 downloadPdf 會回傳 'unconfirmed'（改用瀏覽器下載連結，無法確認存檔）
 
     for (let ci = 0; ci < chapters.length; ci++) {
       const ch = chapters[ci];
@@ -1002,7 +1078,7 @@ const readerBridge = installBooksReaderBridge(pageWindow);
       throwIfStopped();
       debugLog('CHAPTER', `${ci + 1}/${chapters.length}，範圍 ${ch.start}-${ch.end}`);
       const fixedEnd = !isNaN(ch.end);
-      const pdfDoc = await PDFDocument.create();
+      const pdfDoc = await PDFLib.PDFDocument.create();
       let added = 0;
       let consecutiveMiss = 0;
       let firstError = '';
@@ -1033,7 +1109,7 @@ const readerBridge = installBooksReaderBridge(pageWindow);
           ok = true;
           added++;
         } catch (e) {
-          if (e.name === 'AbortError' || e.name === 'ReaderNavigationError' || /extension context invalidated/i.test(e.message)) throw e;
+          if (e.name === 'AbortError' || e.name === 'ReaderNavigationError' || e.name === 'PdfStorageError' || /extension context invalidated/i.test(e.message)) throw e;
           debugLog('PAGE_FAILED', `第 ${page} 頁，${e.message}`);
           missed++;
           if (!firstError) firstError = `第 ${page} 頁：${e.message || '圖片處理失敗'}`;
@@ -1051,7 +1127,6 @@ const readerBridge = installBooksReaderBridge(pageWindow);
         }
         if (ok) consecutiveMiss = 0;
         done++;
-        // 進度：有總頁數→精確；否則→不定量並顯示已抓頁數
         if (hasFixedEnd) setProgress(done / totalPages);
         else setProgress(null);
         setStatus(chapters.length > 1
@@ -1082,68 +1157,27 @@ const readerBridge = installBooksReaderBridge(pageWindow);
         const pdfBytes = await pdfDoc.save();
         throwIfStopped();
         debugLog('PDF_READY', `${pdfBytes.byteLength} bytes`);
-        // folder === undefined → 預設用書名建一層資料夾；傳 '' 則不建
         const uiTitle = (document.getElementById('bk-whole-title') || {}).value?.trim() || '';
         const bookTitle = uiTitle || apiBookTitle || '';
         // 目錄章節名稱是刻意以 / 分隔的子資料夾路徑（nodePath），逐段清理；覆寫檔名則是單一元件。
         const path = name => String(name).split('/').map(sanitizeName).join('/');
         const dir = folder === undefined ? (bookTitle ? sanitizeName(bookTitle) + '/' : '') : (folder ? path(folder) + '/' : '');
         const fname = `${dir}${filenameOverride ? sanitizeName(filenameOverride) : path(ch.name)}.pdf`;
-        setStatus(`儲存 PDF：${shortName}`);
-        const saved = await downloadPdf(pdfBytes, fname);
+        const saved = await downloadPdf(pdfBytes, fname, shortName);
         okCount++;
         if (saved === 'unconfirmed') {
           unconfirmed++;
           appendLog(`${shortName}：已產生 PDF（${added} 頁），但 Tampermonkey 未確認存檔，已改用瀏覽器下載連結；無法確認是否存檔成功，請檢查下載資料夾`);
-        } else appendLog(`${shortName}：已儲存 PDF（${added} 頁）`, 'bk-ok');
+        } else appendLog(`${shortName}：${PDF_SAVED_TEXT}（${added} 頁）`, 'bk-ok');
       } catch (e) {
-        if (e.name === 'AbortError' || e.name === 'ReaderNavigationError' || /extension context invalidated/i.test(e.message)) throw e;
+        if (e.name === 'AbortError' || e.name === 'ReaderNavigationError' || e.name === 'PdfStorageError' || /extension context invalidated/i.test(e.message)) throw e;
         debugLog('PDF_FAILED', e.message);
-        appendLog(`${shortName}：PDF 產生或儲存失敗（${e.message}）`, 'bk-err');
+        appendLog(`${shortName}：${PDF_FAILED_TEXT}（${e.message}）`, 'bk-err');
       }
     }
 
     setProgress(1);
     appendLog(`完成：${okCount}/${chapters.length} 個 PDF${unconfirmed ? `（其中 ${unconfirmed} 個無法確認是否存檔成功）` : ''}`);
-  }
-
-  // 手動輸入的名稱是單一檔名，/ 不代表資料夾。
-  async function downloadManualChapters(chapters, skippedNote = '') {
-    try {
-      await readerFixedLayout();
-      if (chapters.length && (hasPageSignatures() || !templateCandidates().length)) await seedReaderPages();
-      return await downloadChapters(chapters.map(ch => ({ ...ch, name: sanitizeName(ch.name) })));
-    } finally {
-      // 略過的列在工作結束時再列出。
-      if (skippedNote) appendLog(skippedNote, 'bk-err');
-    }
-  }
-
-  // 手動頁碼列：完全空白的列忽略；缺頁碼或範圍顛倒的列標示錯誤並略過，其餘照常下載。
-  function classifyManualRows(rows) {
-    const chapters = [], invalid = [];
-    rows.forEach(({ name, start, end }, i) => {
-      if (!name && !start && !end) return;
-      const s = parseInt(start, 10), e = parseInt(end, 10);
-      const [reason, fields] = isNaN(s) && isNaN(e) ? ['請填起始與結束頁', ['start', 'end']]
-        : isNaN(e) ? ['請填結束頁', ['end']] : isNaN(s) ? ['請填起始頁', ['start']]
-        : e < s ? ['結束頁不可小於起始頁', ['start', 'end']] : ['', []];
-      if (reason) invalid.push({ index: i, reason, fields });
-      else chapters.push({ name: name || `chapter${i + 1}`, start: s, end: e });
-    });
-    return { chapters, invalid };
-  }
-
-  // ready 為 false 時沒有可下載的列：顯示原因，不啟動下載工作。
-  function planManualRows(rows) {
-    const { chapters, invalid } = classifyManualRows(rows);
-    const note = invalid.length
-      ? `已略過 ${invalid.length} 列：${invalid.map(row => `第 ${row.index + 1} 列（${row.reason}）`).join('、')}` : '';
-    if (chapters.length) return { ready: true, chapters, invalid, note };
-    const log = document.getElementById('bk-log');
-    if (log && !taskController) log.innerHTML = '';
-    appendLog(note ? `沒有可下載的章節，${note}` : '請填寫至少一個章節的起始與結束頁。', 'bk-err');
-    return { ready: false, chapters, invalid, note };
   }
 
   function addChapterRow(name = '', start = '', end = '') {
@@ -1177,211 +1211,202 @@ const readerBridge = installBooksReaderBridge(pageWindow);
     for (const field of fields) tr.querySelector(`.bk-${field}`).setAttribute('aria-invalid', 'true');
   }
 
-  // thead 只在有章節列時顯示
   function updateChapterThead() {
     const thead = document.getElementById('bk-thead');
     const tbody = document.getElementById('bk-tbody');
     if (thead && tbody) thead.style.display = tbody.children.length ? '' : 'none';
   }
 
-  function initUI() {
-    if (document.getElementById('bk-fab')) return;
+  // ---------- 面板外觀與掛載（腳本）----------
+  // 浮動按鈕與面板外框；其餘樣式見 src/shared/panel-ui.js。
+  const PANEL_FRAME_CSS = `
+    #bk-fab {
+      position:fixed;bottom:24px;right:24px;z-index:2147483647;
+      width:56px;height:56px;border-radius:50%;background:#171717;color:#fff;
+      border:none;cursor:pointer;box-shadow:0 6px 20px rgba(0,0,0,.18);
+      display:flex;align-items:center;justify-content:center;transition:transform .15s, background .15s;
+    }
+    #bk-fab:hover{background:#000;transform:translateY(-1px)}
+    #bk-fab:active{transform:scale(.94)}
+    #bk-panel {
+      position:fixed;bottom:92px;right:24px;z-index:2147483646;
+      width:400px;max-width:calc(100vw - 32px);max-height:84vh;overflow-y:auto;
+      background:#fff;color:#171717;border:1px solid #e5e5e5;
+      border-radius:16px;padding:18px;
+      font-family:"Plus Jakarta Sans",-apple-system,"Segoe UI","PingFang TC",sans-serif;
+      font-size:15px;line-height:1.55;box-shadow:0 12px 40px rgba(0,0,0,.14);display:none;
+    }`;
 
-    GM_addStyle(`
-      #bk-fab, #bk-panel, #bk-panel * { box-sizing:border-box; }
-      #bk-fab {
-        position:fixed;bottom:24px;right:24px;z-index:2147483647;
-        width:56px;height:56px;border-radius:50%;background:#171717;color:#fff;
-        border:none;cursor:pointer;box-shadow:0 6px 20px rgba(0,0,0,.18);
-        display:flex;align-items:center;justify-content:center;transition:transform .15s, background .15s;
-      }
-      #bk-fab:hover{background:#000;transform:translateY(-1px)}
-      #bk-fab:active{transform:scale(.94)}
-      #bk-panel {
-        position:fixed;bottom:92px;right:24px;z-index:2147483646;
-        width:400px;max-width:calc(100vw - 32px);max-height:84vh;overflow-y:auto;
-        background:#fff;color:#171717;border:1px solid #e5e5e5;
-        border-radius:16px;padding:18px;
-        font-family:"Plus Jakarta Sans",-apple-system,"Segoe UI","PingFang TC",sans-serif;
-        font-size:15px;line-height:1.55;box-shadow:0 12px 40px rgba(0,0,0,.14);display:none;
-      }
-      #bk-panel .bk-ic{display:block;flex:none}
-      /* header */
-      #bk-panel .bk-head{display:flex;align-items:center;gap:9px;margin-bottom:14px}
-      #bk-panel .bk-head-ic{width:30px;height:30px;border-radius:8px;background:#171717;color:#fff;
-        display:flex;align-items:center;justify-content:center;flex:none}
-      #bk-panel .bk-head h3{margin:0;font-size:17px;font-weight:700;letter-spacing:-.01em;flex:1}
-      #bk-panel .bk-close{width:30px;height:30px;border:none;background:transparent;color:#9ca3af;
-        border-radius:8px;cursor:pointer;display:flex;align-items:center;justify-content:center;transition:.15s}
-      #bk-panel .bk-close:hover{background:#f3f4f6;color:#171717}
-      /* api badge */
-      #bk-panel .bk-api-ok{display:none;align-items:center;gap:6px;font-size:13px;color:#15803d;
-        padding:7px 11px;background:#f0fdf4;border:1px solid #bbf7d0;border-radius:10px;margin-bottom:12px}
-      #bk-panel .bk-hint{color:#6b7280;font-size:13.5px;margin:2px 0 12px}
-      /* segmented switch */
-      #bk-panel .bk-switch{position:relative;display:flex;background:#f3f4f6;border-radius:11px;padding:4px;margin-bottom:14px}
-      #bk-panel .bk-switch-thumb{position:absolute;top:4px;left:4px;width:calc(50% - 4px);height:calc(100% - 8px);
-        background:#fff;border-radius:8px;box-shadow:0 1px 3px rgba(0,0,0,.12);
-        transition:transform .22s cubic-bezier(.4,0,.2,1)}
-      #bk-panel .bk-switch[data-active="1"] .bk-switch-thumb{transform:translateX(100%)}
-      #bk-panel .bk-seg{position:relative;z-index:1;flex:1;border:none;background:transparent;cursor:pointer;
-        padding:8px 0;font-size:14px;font-weight:600;color:#6b7280;transition:color .2s;font-family:inherit}
-      #bk-panel .bk-seg.active{color:#171717}
-      #bk-panel .bk-sec{display:none}#bk-panel .bk-sec.active{display:block}
-      /* fields */
-      #bk-panel .bk-field{margin:12px 0}
-      #bk-panel .bk-flabel{font-size:13px;font-weight:600;color:#374151;margin-bottom:5px}
-      #bk-panel .bk-finput{width:100%;background:#fff;border:1px solid #e5e5e5;border-radius:10px;
-        color:#171717;padding:10px 12px;font-size:15px;font-family:inherit;transition:border .15s, box-shadow .15s}
-      #bk-panel .bk-finput::placeholder{color:#9ca3af}
-      #bk-panel .bk-finput:focus{outline:none;border-color:#171717;box-shadow:0 0 0 3px rgba(23,23,23,.08)}
-      /* number input: remove native spinners */
-      #bk-panel input[type=number].bk-finput, #bk-panel input[type=number].bk-in{-moz-appearance:textfield;appearance:textfield}
-      #bk-panel input[type=number].bk-finput::-webkit-outer-spin-button,
-      #bk-panel input[type=number].bk-finput::-webkit-inner-spin-button,
-      #bk-panel input[type=number].bk-in::-webkit-outer-spin-button,
-      #bk-panel input[type=number].bk-in::-webkit-inner-spin-button{-webkit-appearance:none;margin:0}
-      /* table */
-      #bk-panel table{width:100%;border-collapse:collapse;margin:6px 0 8px}
-      #bk-panel th{color:#6b7280;font-size:12px;font-weight:600;padding:4px;text-align:left}
-      #bk-panel td{padding:3px 4px}
-      #bk-panel .bk-in{width:100%;background:#fff;border:1px solid #e5e5e5;border-radius:8px;
-        color:#171717;padding:7px 9px;font-size:14px;font-family:inherit}
-      #bk-panel .bk-in:focus{outline:none;border-color:#171717;box-shadow:0 0 0 3px rgba(23,23,23,.07)}
-      #bk-panel .bk-in[aria-invalid="true"]{border-color:#dc2626}
-      #bk-panel .bk-row-msg{font-size:12px;margin-top:3px}
-      #bk-panel .bk-del{background:transparent;color:#9ca3af;border:none;cursor:pointer;padding:5px;
-        border-radius:7px;display:flex;align-items:center;justify-content:center;transition:.15s}
-      #bk-panel .bk-del:hover{background:#fef2f2;color:#dc2626}
-      /* buttons */
-      #bk-panel .bk-btn{border:none;border-radius:11px;padding:10px 16px;font-size:14.5px;font-weight:600;
-        cursor:pointer;transition:.15s;font-family:inherit;display:inline-flex;align-items:center;
-        justify-content:center;gap:7px}
-      #bk-panel .bk-primary{background:#171717;color:#fff;width:100%;padding:13px}
-      #bk-panel .bk-primary:hover{background:#000}
-      #bk-panel .bk-primary:active{transform:scale(.985)}
-      #bk-panel .bk-secondary{background:#fff;color:#171717;border:1px solid #e5e5e5;width:100%}
-      #bk-panel .bk-secondary:hover{background:#f9fafb;border-color:#d1d5db}
-      #bk-panel .bk-btn:disabled{opacity:.45;cursor:not-allowed}
-      /* progress */
-      #bk-panel #bk-progress{display:none;margin-top:14px}
-      #bk-panel .bk-progress-bar{height:6px;background:#f0f0f1;border-radius:99px;overflow:hidden}
-      #bk-panel #bk-bar{height:100%;width:0;background:#171717;border-radius:99px;transition:width .25s ease}
-      #bk-panel #bk-progress.bk-indet #bk-bar{animation:bk-indet 1.1s ease-in-out infinite}
-      @keyframes bk-indet{0%{margin-left:-40%}100%{margin-left:100%}}
-      #bk-panel #bk-status{font-size:13px;color:#374151;margin-top:8px;text-align:center;
-        white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-      /* log */
-      #bk-panel #bk-log{margin-top:12px;display:flex;flex-direction:column;gap:3px}
-      #bk-panel #bk-log:empty{display:none}
-      #bk-panel .bk-line{display:flex;align-items:center;gap:6px;font-size:13px;color:#374151;
-        white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-      #bk-panel .bk-line span{overflow:hidden;text-overflow:ellipsis}
-      #bk-panel .bk-ok{color:#15803d}#bk-panel .bk-err{color:#dc2626}
-      /* toc actions */
-      #bk-panel .bk-toc-actions{display:flex;align-items:center;gap:6px;margin:12px 0 8px;flex-wrap:wrap}
-      #bk-panel .bk-mini{background:#fff;color:#374151;border:1px solid #e5e5e5;border-radius:8px;
-        font-size:12.5px;padding:5px 10px;cursor:pointer;font-family:inherit;transition:.15s}
-      #bk-panel .bk-mini:hover{background:#f9fafb;border-color:#d1d5db}
-      #bk-panel .bk-toc-selinfo{font-size:12.5px;color:#6b7280;margin-left:auto}
-      #bk-panel .bk-toc-selinfo b{color:#171717}
-      #bk-panel .bk-toc-tree{max-height:260px;overflow-y:auto;background:#fafafa;border:1px solid #e5e5e5;
-        border-radius:12px;padding:8px;margin:6px 0 10px}
-      #bk-panel .bk-toc-row{display:flex;align-items:center;gap:7px;padding:4px 4px;border-radius:7px;font-size:14px}
-      #bk-panel .bk-toc-row:hover{background:#f0f0f1}
-      #bk-panel .bk-toc-tgl{width:16px;height:16px;display:flex;align-items:center;justify-content:center;
-        color:#9ca3af;flex:none}
-      #bk-panel .bk-toc-tgl-on{cursor:pointer;border-radius:5px}
-      #bk-panel .bk-toc-tgl-on:hover{background:#e5e7eb;color:#171717}
-      #bk-panel .bk-toc-name{cursor:pointer;color:#171717;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;flex:1}
-      /* custom checkbox */
-      #bk-panel .bk-check{position:relative;display:flex;flex:none;cursor:pointer}
-      #bk-panel .bk-check input{position:absolute;opacity:0;width:0;height:0}
-      #bk-panel .bk-check-box{width:19px;height:19px;border:1.5px solid #d1d5db;border-radius:6px;background:#fff;
-        display:flex;align-items:center;justify-content:center;color:#fff;transition:.15s}
-      #bk-panel .bk-check-box .bk-ic{opacity:0;transition:opacity .12s}
-      #bk-panel .bk-check input:checked + .bk-check-box{background:#171717;border-color:#171717}
-      #bk-panel .bk-check input:checked + .bk-check-box .bk-ic{opacity:1}
-      #bk-panel .bk-check input:focus-visible + .bk-check-box{box-shadow:0 0 0 3px rgba(23,23,23,.15)}
-      /* advanced */
-      #bk-panel .bk-adv{margin-top:14px;border-top:1px solid #eee;padding-top:10px}
-      #bk-panel .bk-adv summary{font-size:13.5px;color:#6b7280;cursor:pointer;user-select:none;list-style:none}
-      #bk-panel .bk-adv summary::-webkit-details-marker{display:none}
-      #bk-panel .bk-adv summary:hover{color:#171717}
-      #bk-panel .bk-adv summary::before{content:"›";display:inline-block;margin-right:6px;transition:transform .2s}
-      #bk-panel .bk-adv[open] summary::before{transform:rotate(90deg)}
-      /* custom scrollbar */
-      #bk-panel ::-webkit-scrollbar, #bk-panel::-webkit-scrollbar{width:9px;height:9px}
-      #bk-panel ::-webkit-scrollbar-thumb, #bk-panel::-webkit-scrollbar-thumb{
-        background:#d4d4d8;border-radius:99px;border:2px solid transparent;background-clip:content-box}
-      #bk-panel ::-webkit-scrollbar-thumb:hover, #bk-panel::-webkit-scrollbar-thumb:hover{background:#a1a1aa;background-clip:content-box}
-      #bk-panel ::-webkit-scrollbar-track, #bk-panel::-webkit-scrollbar-track{background:transparent}
-      @media (prefers-reduced-motion: reduce){
-        #bk-panel *, #bk-fab{transition:none!important;animation:none!important}
-      }
-    `);
+  function injectPanelStyle(css) {
+    GM_addStyle(css);
+  }
 
-    const fab = document.createElement('button');
-    fab.id = 'bk-fab'; fab.title = '電子書下載工具';
-    fab.innerHTML = icon('book', 26);
-    document.body.appendChild(fab);
+  function mountPanelElement(el) {
+    document.body.appendChild(el);
+  }
 
-    const panel = document.createElement('div');
-    panel.id = 'bk-panel';
-    panel.innerHTML = `
-      <div class="bk-head">
-        <span class="bk-head-ic">${icon('book', 18)}</span>
-        <h3>電子書下載</h3>
-        <button class="bk-close" id="bk-close" title="關閉">${icon('close', 18)}</button>
+  // 腳本不支援文字 EPUB，面板不需依書籍調整（工作開始時才拒絕）。
+  function adaptPanelToBook() {}
+
+  // ---------- 面板：樣式、內容、事件與啟動 ----------
+  // 平台提供 PANEL_FRAME_CSS（浮動按鈕與面板外框）、injectPanelStyle、mountPanelElement、adaptPanelToBook。
+  const PANEL_CSS = `
+    #bk-fab, #bk-panel, #bk-panel * { box-sizing:border-box; }${PANEL_FRAME_CSS}
+    #bk-panel .bk-ic{display:block;flex:none}
+    #bk-panel .bk-head{display:flex;align-items:center;gap:9px;margin-bottom:14px}
+    #bk-panel .bk-head-ic{width:30px;height:30px;border-radius:8px;background:#171717;color:#fff;
+      display:flex;align-items:center;justify-content:center;flex:none}
+    #bk-panel .bk-head h3{margin:0;font-size:17px;font-weight:700;letter-spacing:-.01em;flex:1}
+    #bk-panel .bk-close{width:30px;height:30px;border:none;background:transparent;color:#9ca3af;
+      border-radius:8px;cursor:pointer;display:flex;align-items:center;justify-content:center;transition:.15s}
+    #bk-panel .bk-close:hover{background:#f3f4f6;color:#171717}
+    #bk-panel .bk-hint{color:#6b7280;font-size:13.5px;margin:2px 0 12px}
+    #bk-panel .bk-switch{position:relative;display:flex;background:#f3f4f6;border-radius:11px;padding:4px;margin-bottom:14px}
+    #bk-panel .bk-switch-thumb{position:absolute;top:4px;left:4px;width:calc(50% - 4px);height:calc(100% - 8px);
+      background:#fff;border-radius:8px;box-shadow:0 1px 3px rgba(0,0,0,.12);
+      transition:transform .22s cubic-bezier(.4,0,.2,1)}
+    #bk-panel .bk-switch[data-active="1"] .bk-switch-thumb{transform:translateX(100%)}
+    #bk-panel .bk-seg{position:relative;z-index:1;flex:1;border:none;background:transparent;cursor:pointer;
+      padding:8px 0;font-size:14px;font-weight:600;color:#6b7280;transition:color .2s;font-family:inherit}
+    #bk-panel .bk-seg.active{color:#171717}
+    #bk-panel .bk-sec{display:none}#bk-panel .bk-sec.active{display:block}
+    #bk-panel .bk-field{margin:12px 0}
+    #bk-panel .bk-flabel{font-size:13px;font-weight:600;color:#374151;margin-bottom:5px}
+    #bk-panel .bk-finput{width:100%;background:#fff;border:1px solid #e5e5e5;border-radius:10px;
+      color:#171717;padding:10px 12px;font-size:15px;font-family:inherit;transition:border .15s, box-shadow .15s}
+    #bk-panel .bk-finput::placeholder{color:#9ca3af}
+    #bk-panel .bk-finput:focus{outline:none;border-color:#171717;box-shadow:0 0 0 3px rgba(23,23,23,.08)}
+    #bk-panel input[type=number].bk-finput, #bk-panel input[type=number].bk-in{-moz-appearance:textfield;appearance:textfield}
+    #bk-panel input[type=number].bk-finput::-webkit-outer-spin-button,
+    #bk-panel input[type=number].bk-finput::-webkit-inner-spin-button,
+    #bk-panel input[type=number].bk-in::-webkit-outer-spin-button,
+    #bk-panel input[type=number].bk-in::-webkit-inner-spin-button{-webkit-appearance:none;margin:0}
+    #bk-panel table{width:100%;border-collapse:collapse;margin:6px 0 8px}
+    #bk-panel th{color:#6b7280;font-size:12px;font-weight:600;padding:4px;text-align:left}
+    #bk-panel td{padding:3px 4px}
+    #bk-panel .bk-in{width:100%;background:#fff;border:1px solid #e5e5e5;border-radius:8px;
+      color:#171717;padding:7px 9px;font-size:14px;font-family:inherit}
+    #bk-panel .bk-in:focus{outline:none;border-color:#171717;box-shadow:0 0 0 3px rgba(23,23,23,.07)}
+    #bk-panel .bk-in[aria-invalid="true"]{border-color:#dc2626}
+    #bk-panel .bk-row-msg{font-size:12px;margin-top:3px}
+    #bk-panel .bk-del{background:transparent;color:#9ca3af;border:none;cursor:pointer;padding:5px;
+      border-radius:7px;display:flex;align-items:center;justify-content:center;transition:.15s}
+    #bk-panel .bk-del:hover{background:#fef2f2;color:#dc2626}
+    #bk-panel .bk-btn{border:none;border-radius:11px;padding:10px 16px;font-size:14.5px;font-weight:600;
+      cursor:pointer;transition:.15s;font-family:inherit;display:inline-flex;align-items:center;
+      justify-content:center;gap:7px}
+    #bk-panel .bk-primary{background:#171717;color:#fff;width:100%;padding:13px}
+    #bk-panel .bk-primary:hover{background:#000}
+    #bk-panel .bk-primary:active{transform:scale(.985)}
+    #bk-panel .bk-secondary{background:#fff;color:#171717;border:1px solid #e5e5e5;width:100%}
+    #bk-panel .bk-secondary:hover{background:#f9fafb;border-color:#d1d5db}
+    #bk-panel .bk-btn:disabled{opacity:.45;cursor:not-allowed}
+    #bk-panel #bk-progress{display:none;margin-top:14px}
+    #bk-panel .bk-progress-bar{height:6px;background:#f0f0f1;border-radius:99px;overflow:hidden}
+    #bk-panel #bk-bar{height:100%;width:0;background:#171717;border-radius:99px;transition:width .25s ease}
+    #bk-panel #bk-progress.bk-indet #bk-bar{animation:bk-indet 1.1s ease-in-out infinite}
+    @keyframes bk-indet{0%{margin-left:-40%}100%{margin-left:100%}}
+    #bk-panel #bk-status{font-size:13px;color:#374151;margin-top:8px;text-align:center;
+      white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+    #bk-panel #bk-log{margin-top:12px;display:flex;flex-direction:column;gap:3px}
+    #bk-panel #bk-log:empty{display:none}
+    #bk-panel .bk-line{display:flex;align-items:center;gap:6px;font-size:13px;color:#374151;
+      white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+    #bk-panel .bk-line span{overflow:hidden;text-overflow:ellipsis}
+    #bk-panel .bk-ok{color:#15803d}#bk-panel .bk-err{color:#dc2626}
+    #bk-panel .bk-toc-actions{display:flex;align-items:center;gap:6px;margin:12px 0 8px;flex-wrap:wrap}
+    #bk-panel .bk-mini{background:#fff;color:#374151;border:1px solid #e5e5e5;border-radius:8px;
+      font-size:12.5px;padding:5px 10px;cursor:pointer;font-family:inherit;transition:.15s}
+    #bk-panel .bk-mini:hover{background:#f9fafb;border-color:#d1d5db}
+    #bk-panel .bk-toc-selinfo{font-size:12.5px;color:#6b7280;margin-left:auto}
+    #bk-panel .bk-toc-selinfo b{color:#171717}
+    #bk-panel .bk-toc-tree{max-height:260px;overflow-y:auto;background:#fafafa;border:1px solid #e5e5e5;
+      border-radius:12px;padding:8px;margin:6px 0 10px}
+    #bk-panel .bk-toc-row{display:flex;align-items:center;gap:7px;padding:4px 4px;border-radius:7px;font-size:14px}
+    #bk-panel .bk-toc-row:hover{background:#f0f0f1}
+    #bk-panel .bk-toc-tgl{width:16px;height:16px;display:flex;align-items:center;justify-content:center;
+      color:#9ca3af;flex:none}
+    #bk-panel .bk-toc-tgl-on{cursor:pointer;border-radius:5px}
+    #bk-panel .bk-toc-tgl-on:hover{background:#e5e7eb;color:#171717}
+    #bk-panel .bk-toc-name{cursor:pointer;color:#171717;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;flex:1}
+    #bk-panel .bk-check{position:relative;display:flex;flex:none;cursor:pointer}
+    #bk-panel .bk-check input{position:absolute;opacity:0;width:0;height:0}
+    #bk-panel .bk-check-box{width:19px;height:19px;border:1.5px solid #d1d5db;border-radius:6px;background:#fff;
+      display:flex;align-items:center;justify-content:center;color:#fff;transition:.15s}
+    #bk-panel .bk-check-box .bk-ic{opacity:0;transition:opacity .12s}
+    #bk-panel .bk-check input:checked + .bk-check-box{background:#171717;border-color:#171717}
+    #bk-panel .bk-check input:checked + .bk-check-box .bk-ic{opacity:1}
+    #bk-panel .bk-check input:focus-visible + .bk-check-box{box-shadow:0 0 0 3px rgba(23,23,23,.15)}
+    #bk-panel .bk-adv{margin-top:14px;border-top:1px solid #eee;padding-top:10px}
+    #bk-panel .bk-adv summary{font-size:13.5px;color:#6b7280;cursor:pointer;user-select:none;list-style:none}
+    #bk-panel .bk-adv summary::-webkit-details-marker{display:none}
+    #bk-panel .bk-adv summary:hover{color:#171717}
+    #bk-panel .bk-adv summary::before{content:"›";display:inline-block;margin-right:6px;transition:transform .2s}
+    #bk-panel .bk-adv[open] summary::before{transform:rotate(90deg)}
+    #bk-panel ::-webkit-scrollbar, #bk-panel::-webkit-scrollbar{width:9px;height:9px}
+    #bk-panel ::-webkit-scrollbar-thumb, #bk-panel::-webkit-scrollbar-thumb{
+      background:#d4d4d8;border-radius:99px;border:2px solid transparent;background-clip:content-box}
+    #bk-panel ::-webkit-scrollbar-thumb:hover, #bk-panel::-webkit-scrollbar-thumb:hover{background:#a1a1aa;background-clip:content-box}
+    #bk-panel ::-webkit-scrollbar-track, #bk-panel::-webkit-scrollbar-track{background:transparent}
+    @media (prefers-reduced-motion: reduce){
+      #bk-panel *, #bk-fab{transition:none!important;animation:none!important}
+    }
+  `;
+
+  const PANEL_HTML = `
+    <div class="bk-head">
+      <span class="bk-head-ic">${icon('book', 18)}</span>
+      <h3>電子書下載</h3>
+      <button class="bk-close" id="bk-close" title="關閉">${icon('close', 18)}</button>
+    </div>
+
+    <div class="bk-switch" id="bk-switch" data-active="0">
+      <span class="bk-switch-thumb"></span>
+      <button class="bk-seg active" data-tab="whole">整本下載</button>
+      <button class="bk-seg" data-tab="chapter">分章節下載</button>
+    </div>
+
+    <div class="bk-sec active" id="bk-sec-whole">
+      <div class="bk-field">
+        <div class="bk-flabel">書名（檔名）</div>
+        <input class="bk-finput" id="bk-whole-title" placeholder="書名">
       </div>
-
-      <div class="bk-switch" id="bk-switch" data-active="0">
-        <span class="bk-switch-thumb"></span>
-        <button class="bk-seg active" data-tab="whole">整本下載</button>
-        <button class="bk-seg" data-tab="chapter">分章節下載</button>
+      <div class="bk-field">
+        <div class="bk-flabel">結束頁（書本總頁數）</div>
+        <input class="bk-finput" id="bk-whole-end" type="number" min="1" placeholder="留空 = 自動下載至結尾">
       </div>
+      <button class="bk-btn bk-primary" id="bk-whole-btn">${icon('download', 18)}下載整本 PDF</button>
+    </div>
 
-      <div class="bk-sec active" id="bk-sec-whole">
-        <div class="bk-field">
-          <div class="bk-flabel">書名（檔名）</div>
-          <input class="bk-finput" id="bk-whole-title" placeholder="書名">
+    <div class="bk-sec" id="bk-sec-chapter">
+      <p class="bk-hint" id="bk-toc-hint">正在讀取閱讀器目錄…若書本載入完成後仍未出現，請重新整理頁面。</p>
+      <div id="bk-toc-wrap" style="display:none">
+        <div class="bk-toc-actions">
+          <button class="bk-mini" id="bk-toc-all">全選</button>
+          <button class="bk-mini" id="bk-toc-none">全不選</button>
+          <button class="bk-mini" id="bk-toc-top">只選最上層</button>
+          <button class="bk-mini" id="bk-toc-collapse">全部收合</button>
+          <span class="bk-toc-selinfo">已選 <b id="bk-toc-count">0</b></span>
         </div>
-        <div class="bk-field">
-          <div class="bk-flabel">結束頁（書本總頁數）</div>
-          <input class="bk-finput" id="bk-whole-end" type="number" min="1" placeholder="留空 = 自動下載至結尾">
-        </div>
-        <button class="bk-btn bk-primary" id="bk-whole-btn">${icon('download', 18)}下載整本 PDF</button>
-      </div>
-
-      <div class="bk-sec" id="bk-sec-chapter">
-        <p class="bk-hint" id="bk-toc-hint">正在讀取閱讀器目錄…若書本載入完成後仍未出現，請重新整理頁面。</p>
-        <div id="bk-toc-wrap" style="display:none">
-          <div class="bk-toc-actions">
-            <button class="bk-mini" id="bk-toc-all">全選</button>
-            <button class="bk-mini" id="bk-toc-none">全不選</button>
-            <button class="bk-mini" id="bk-toc-top">只選最上層</button>
-            <button class="bk-mini" id="bk-toc-collapse">全部收合</button>
-            <span class="bk-toc-selinfo">已選 <b id="bk-toc-count">0</b></span>
-          </div>
-          <div id="bk-toc-tree" class="bk-toc-tree"></div>
-          <button class="bk-btn bk-primary" id="bk-dl-selected">${icon('download', 18)}下載所選章節</button>
+        <div id="bk-toc-tree" class="bk-toc-tree"></div>
+        <button class="bk-btn bk-primary" id="bk-dl-selected">${icon('download', 18)}下載所選章節</button>
         <button class="bk-btn bk-secondary" id="bk-verify-selected" style="margin-top:8px">驗證所選章節定位</button>
-        </div>
-
-        <details class="bk-adv">
-          <summary>進階：手動輸入頁碼範圍</summary>
-          <table><thead id="bk-thead" style="display:none"><tr><th>名稱</th><th>起始頁</th><th>結束頁</th><th></th></tr></thead>
-            <tbody id="bk-tbody"></tbody></table>
-          <button class="bk-btn bk-secondary" id="bk-add">${icon('plus', 16)}新增章節</button>
-          <button class="bk-btn bk-primary" id="bk-chapter-btn" style="margin-top:8px">${icon('download', 18)}下載手動章節</button>
-        </details>
       </div>
 
-      <div id="bk-progress">
-        <div class="bk-progress-bar"><div id="bk-bar"></div></div>
-        <div id="bk-status"></div>
-      </div>
-      <div style="display:flex;gap:8px;margin-top:10px">
+      <details class="bk-adv">
+        <summary>進階：手動輸入頁碼範圍</summary>
+        <table><thead id="bk-thead" style="display:none"><tr><th>名稱</th><th>起始頁</th><th>結束頁</th><th></th></tr></thead>
+          <tbody id="bk-tbody"></tbody></table>
+        <button class="bk-btn bk-secondary" id="bk-add">${icon('plus', 16)}新增章節</button>
+        <button class="bk-btn bk-primary" id="bk-chapter-btn" style="margin-top:8px">${icon('download', 18)}下載手動章節</button>
+      </details>
+    </div>
+
+    <div id="bk-progress">
+      <div class="bk-progress-bar"><div id="bk-bar"></div></div>
+      <div id="bk-status"></div>
+    </div>
+    <div style="display:flex;gap:8px;margin-top:10px">
       <button class="bk-btn bk-secondary" id="bk-stop" disabled>停止下載</button>
       <button class="bk-btn bk-secondary" id="bk-export-log">匯出診斷紀錄</button>
     </div>
@@ -1389,10 +1414,25 @@ const readerBridge = installBooksReaderBridge(pageWindow);
       <pre id="bk-debug-log" style="max-height:220px;overflow:auto;white-space:pre-wrap;word-break:break-all;font-size:11px"></pre>
     </details>
     <div id="bk-log"></div>
-    `;
-    document.body.appendChild(panel);
+  `;
 
-    // 分段切換 switch
+  let togglePanel = null;
+
+  function initUI() {
+    if (document.getElementById('bk-fab')) return;
+
+    injectPanelStyle(PANEL_CSS);
+
+    const fab = document.createElement('button');
+    fab.id = 'bk-fab'; fab.title = '電子書下載工具';
+    fab.innerHTML = icon('book', 26);
+    mountPanelElement(fab);
+
+    const panel = document.createElement('div');
+    panel.id = 'bk-panel';
+    panel.innerHTML = PANEL_HTML;
+    mountPanelElement(panel);
+
     const sw = document.getElementById('bk-switch');
     sw.querySelectorAll('.bk-seg').forEach((btn, i) => {
       btn.addEventListener('click', () => {
@@ -1406,7 +1446,7 @@ const readerBridge = installBooksReaderBridge(pageWindow);
     });
 
     let open = false;
-    const togglePanel = (show) => {
+    togglePanel = (show) => {
       open = show != null ? show : !open;
       panel.style.display = open ? 'block' : 'none';
       if (open) scanAll();
@@ -1420,8 +1460,8 @@ const readerBridge = installBooksReaderBridge(pageWindow);
       });
     });
 
-    // Apply any results that arrived before UI was ready
     if (apiBookTitle) setUI('bk-whole-title', apiBookTitle);
+    adaptPanelToBook();
 
     initDebugControls();
     document.getElementById('bk-add').addEventListener('click', () => addChapterRow());
@@ -1467,7 +1507,7 @@ const readerBridge = installBooksReaderBridge(pageWindow);
     document.getElementById('bk-verify-selected').addEventListener('click', () => {
       const btn = document.getElementById('bk-verify-selected');
       withProgress(btn, async () => {
-        await readerFixedLayout(); // 新工作開始：讓閱讀器端清除前一次的定位失敗狀態
+        requireSupportedBook(await readerRequest('info')); // 新工作開始：讓閱讀器端清除前一次的定位失敗狀態
         const seeds = [...new Set([Math.min(2, tocNodes.length - 1), tocNodes.length - 1, 0])];
         let baseline;
         for (let run = 0; run < seeds.length; run++) {
@@ -1476,7 +1516,7 @@ const readerBridge = installBooksReaderBridge(pageWindow);
           const chapters = await downloadSelectedToc((done, total, name) => {
             setStatus(`驗證 ${run + 1}/${seeds.length}：${done}/${total} ${String(name).split('/').pop()}`);
           }, true);
-          const snapshot = JSON.stringify(chapters.map(ch => [ch.name, ch.start, ch.end]));
+          const snapshot = JSON.stringify(chapters);
           if (baseline != null && snapshot !== baseline) throw new Error('不同起始位置的章節範圍不一致，已拒絕下載');
           baseline = snapshot;
         }
@@ -1487,7 +1527,7 @@ const readerBridge = installBooksReaderBridge(pageWindow);
 
     document.getElementById('bk-dl-selected').addEventListener('click', () => {
       const btn = document.getElementById('bk-dl-selected');
-      withProgress(btn, () => downloadSelectedToc((done, total, name, page) => {
+      withProgress(btn, () => downloadSelectedToc((done, total, name) => {
         setStatus(`偵測頁碼 ${done}/${total}：${String(name).split('/').pop()}`);
       }));
     });

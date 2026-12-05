@@ -2,9 +2,15 @@ const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const vm = require('node:vm');
+const path = require('node:path');
+// Paths are relative to the repository root, whatever the working directory.
+const read = file => fs.readFileSync(path.join(__dirname, '..', file), 'utf8');
 
-async function render({ fontStalls = false, imageStalls = false, imageFails = false, imageCached = false, svg = null, elements = [], fonts = '', sections = null } = {}) {
-  const events = [], messages = [];
+// The print page receives one JSON line per section, cut into chunks of `chunkSize` characters (content.js).
+const jsonLines = items => items.map(item => `${JSON.stringify(item)}\n`).join('');
+async function render({ fontStalls = false, imageStalls = false, imageFails = false, imageCached = false, svg = null, elements = [], fonts = '', sections = null,
+  chunkSize = Infinity, data = null, clobber = false } = {}) {
+  const events = [], messages = [], timeouts = [];
   let layouts = 0;
   const listeners = new Map();
   const image = {
@@ -34,7 +40,14 @@ async function render({ fontStalls = false, imageStalls = false, imageFails = fa
   }] : [];
   if (svg) setTimeout(() => { events.push(svg.fails ? 'svg-error' : 'svg-ready'); svgListeners.get(svg.fails ? 'error' : 'load')?.(); }, svg.after);
   const root = {
-    children: [], appendChild(section) { this.children.push(section); }, textContent: '',
+    children: [], textContent: '',
+    appendChild(section) {
+      this.children.push(section);
+      // Book content now sits in the document: model elements named like document members shadowing them.
+      if (clobber) for (const name of ['fonts', 'documentElement', 'head', 'getElementById', 'createElement', 'querySelectorAll']) {
+        Object.defineProperty(document, name, { configurable: true, get() { events.push(`clobbered ${name}`); return {}; } });
+      }
+    },
     querySelectorAll: selector => selector === 'image' ? svgImages : [image],
     getBoundingClientRect: () => { layouts++; events.push('layout'); return {}; },
   };
@@ -53,21 +66,24 @@ async function render({ fontStalls = false, imageStalls = false, imageFails = fa
       return fontStalls ? new Promise(() => {}) : Promise.resolve().then(() => events.push('fonts-ready'));
     } },
   };
+  const text = data ?? jsonLines(sections || [{ html: '章節文字', fonts }]);
+  const chunks = [];
+  for (let offset = 0; offset < text.length; offset += Math.min(chunkSize, text.length)) chunks.push(text.slice(offset, offset + chunkSize));
   const runtime = { sendMessage: async msg => {
     messages.push(msg);
     if (svg && msg.type === 'REFLOW_RENDER_READY') events.push('ready');
-    if (msg.type === 'REFLOW_DOCUMENT') return msg.index == null
-      ? { ok: true, count: 1 }
-      : { ok: true, data: JSON.stringify(sections || [{ html: '章節文字', fonts }]) };
+    if (msg.type === 'REFLOW_DOCUMENT') return msg.index == null ? { ok: true, count: chunks.length } : { ok: true, data: chunks[msg.index] };
     return { ok: true };
   } };
   let frames = 0;
   const context = vm.createContext({
     location: { search: '?id=fixture' }, URLSearchParams, chrome: { runtime }, document,
     // Section html is plain text here; '|' marks a TOC anchor: an end anchor keeps the text before it, a start anchor the text after it.
+    // '§' stands for an element whose only content is a CSS background image (style="background-image: …").
     DOMParser: class { parseFromString(html) {
-      const body = { text: html, get textContent() { return this.text; }, get childNodes() { return [this.text]; },
-        querySelectorAll: () => elements, querySelector: () => null };
+      const body = { text: html, get textContent() { return this.text.replaceAll('§', ''); }, get childNodes() { return [this.text]; },
+        querySelectorAll: () => elements,
+        querySelector: selector => selector.split(',').includes('[style*="background-image"]') && body.text.includes('§') ? {} : null };
       let keep;
       const range = { setStartBefore() { keep = 0; }, setEndBefore() { keep = 1; }, setEnd() {}, setStart() {},
         deleteContents() { body.text = body.text.split('|')[keep] ?? ''; } };
@@ -75,18 +91,18 @@ async function render({ fontStalls = false, imageStalls = false, imageFails = fa
     } },
     // Model a hidden Chrome tab: animation frame callbacks never execute.
     requestAnimationFrame: () => { frames++; },
-    setTimeout: (fn, ms) => setTimeout(fn, ms === 20000 ? 30 : ms), clearTimeout,
+    setTimeout: (fn, ms) => { timeouts.push(ms); return setTimeout(fn, ms >= 20000 && ms < 30000 ? 30 : ms); }, clearTimeout,
   });
   // print.html loads the shared validator before print.js.
-  vm.runInContext(fs.readFileSync('extension/reflow-plan.js', 'utf8'), context);
-  const execution = vm.runInContext(fs.readFileSync('extension/print.js', 'utf8'), context);
+  vm.runInContext(read('extension/reflow-plan.js'), context);
+  const execution = vm.runInContext(read('extension/print.js'), context);
   let watchdog;
   try {
     await Promise.race([execution, new Promise((_, reject) => {
       watchdog = setTimeout(() => reject(new Error('print page did not finish')), 1000);
     })]);
   } finally { clearTimeout(watchdog); }
-  return { events, messages, frames, layouts, documentElement, root, head, context };
+  return { events, messages, frames, layouts, documentElement, root, head, context, timeouts };
 }
 
 test('background print page waits for resources and reports ready without animation frames', async () => {
@@ -171,16 +187,18 @@ test('injected fonts CSS must consist only of @font-face rules with data: URLs',
   }
 });
 
-test('extension pages run under a CSP that still lets the worker reach the reader hosts', () => {
-  const policy = JSON.parse(fs.readFileSync('extension/manifest.json', 'utf8')).content_security_policy.extension_pages;
+test('extension pages run under a deny-by-default CSP that still lets the worker reach the two reader hosts', () => {
+  const policy = JSON.parse(read('extension/manifest.json')).content_security_policy.extension_pages;
   const directives = Object.fromEntries(policy.split(';').map(part => part.trim().split(/\s+/)).map(([name, ...values]) => [name, values]));
+  assert.deepEqual(directives['default-src'], ["'none'"]);
+  assert.deepEqual(directives['connect-src'], ['https://streaming-ebook.books.com.tw', 'https://appapi-ebook.books.com.tw']);
   assert.deepEqual(directives['script-src'], ["'self'"]);
   assert.deepEqual(directives['img-src'], ['data:', 'blob:']);
   assert.deepEqual(directives['font-src'], ['data:']);
   assert.deepEqual(directives['media-src'], ["'none'"]);
   assert.deepEqual(directives['style-src'], ["'self'", "'unsafe-inline'"]);
   // background.js fetches these two origins; both must stay inside connect-src.
-  const background = fs.readFileSync('extension/background.js', 'utf8');
+  const background = read('extension/background.js');
   for (const origin of ['https://streaming-ebook.books.com.tw', 'https://appapi-ebook.books.com.tw']) {
     assert.ok(background.includes(`'${origin}'`));
     assert.ok(directives['connect-src'].some(source => source === origin || (source.startsWith('https://*.') && origin.endsWith(source.slice(9)))), origin);
@@ -188,9 +206,9 @@ test('extension pages run under a CSP that still lets the worker reach the reade
 });
 
 test('print page and content script load the shared @font-face validator before using it', () => {
-  const html = fs.readFileSync('extension/print.html', 'utf8');
+  const html = read('extension/print.html');
   assert.ok(html.indexOf('src="reflow-plan.js"') >= 0 && html.indexOf('src="reflow-plan.js"') < html.indexOf('src="print.js"'));
-  const scripts = JSON.parse(fs.readFileSync('extension/manifest.json', 'utf8')).content_scripts.find(entry => entry.js.includes('content.js')).js;
+  const scripts = JSON.parse(read('extension/manifest.json')).content_scripts.find(entry => entry.js.includes('content.js')).js;
   assert.ok(scripts.indexOf('reflow-plan.js') >= 0 && scripts.indexOf('reflow-plan.js') < scripts.indexOf('content.js'));
   assert.equal(typeof require('../extension/reflow-plan.js').fontFacesOnly, 'function');
 });
@@ -255,13 +273,15 @@ function box(writingMode, { display = 'block', width = 100, height = 100, scroll
     getBoundingClientRect: () => ({ width, height }), closest: () => ({ dataset: { section } }) };
 }
 async function overflow(rootMode, elements, { scrollWidth = 672, scrollHeight = 986 } = {}) {
-  const { context, documentElement } = await render();
+  const { context, documentElement, root } = await render();
   const book = box(rootMode);
   for (const el of elements) el.parentElement ||= book;
   Object.assign(documentElement, { clientWidth: 672, clientHeight: 986, scrollWidth, scrollHeight, style: {} });
   if (rootMode !== 'horizontal-tb') documentElement.dataset.writingMode = rootMode;
   context.getComputedStyle = el => ({ writingMode: el.writingMode, display: el.display });
-  context.document.querySelectorAll = selector => { assert.equal(selector, '#book *'); return elements; };
+  context.document.querySelectorAll = () => assert.fail('the overflow check reads the book root taken before content was added');
+  const sectionImages = root.querySelectorAll;
+  root.querySelectorAll = selector => selector === '*' ? elements : sectionImages(selector);
   const result = context.booksPrintOverflow();
   assert.equal(documentElement.style.overflow, '', 'scrollbars are hidden only while measuring');
   return result;
@@ -285,7 +305,7 @@ test('print overflow check passes paginating layouts and names what Chrome would
 });
 
 test('vertical print rules only apply under the root writing-mode attribute', () => {
-  const css = fs.readFileSync('extension/print.css', 'utf8');
+  const css = read('extension/print.css');
   const vertical = css.slice(css.indexOf('html[data-writing-mode="vertical-rl"]'));
   for (const mode of ['vertical-rl', 'vertical-lr']) assert.ok(css.includes(`html[data-writing-mode="${mode}"] { writing-mode: ${mode}; }`), mode);
   assert.equal(css.indexOf('html[data-writing-mode'), css.indexOf('html[data-writing-mode="vertical-rl"]'));
@@ -295,7 +315,68 @@ test('vertical print rules only apply under the root writing-mode attribute', ()
 });
 
 test('sections laid out in another mode than the root use the root mode, and 直排 images fit the page width', () => {
-  const css = fs.readFileSync('extension/print.css', 'utf8');
+  const css = read('extension/print.css');
   assert.ok(css.includes('.book-section[data-forced-mode] * { writing-mode: inherit !important; }'));
   assert.ok(css.includes('html[data-writing-mode] img, html[data-writing-mode] svg { max-inline-size: 100%; max-width: calc(178mm - 1lh) !important; }'));
+});
+
+test('book content cannot shadow the document objects the print page relies on (DOM clobbering)', async () => {
+  // `name` makes <img>, <form>, <embed> and <iframe> named properties of document; print.js drops it. `id` stays:
+  // TOC anchors and <use href="#…"> need it, and only <object> (removed) or an <img> that also has a name uses it.
+  const img = element('img', { src: 'data:image/png;base64,QUJD', name: 'fonts', id: 'fig1' });
+  const form = element('div', { name: 'documentElement', id: 'chapter-2' });
+  const { messages, events, context, documentElement, root } = await render({ elements: [img, form], clobber: true,
+    sections: [{ section: 1, html: '第一節' }, { section: 2, html: '第二節' }] });
+  assert.deepEqual([img.kept, form.kept], [{ src: 'data:image/png;base64,QUJD', id: 'fig1' }, { id: 'chapter-2' }]);
+  // Even if a later section did shadow them, the page keeps the objects it took before adding any content.
+  assert.equal(messages.find(msg => msg.type === 'REFLOW_RENDER_READY').error, undefined);
+  assert.deepEqual(root.children.map(section => section.dataset.section), ['1', '2']);
+  Object.assign(documentElement, { clientWidth: 672, clientHeight: 986, scrollWidth: 672, scrollHeight: 986, style: {} });
+  context.getComputedStyle = () => ({ writingMode: 'horizontal-tb', display: 'block' });
+  root.querySelectorAll = () => [];
+  assert.equal(context.booksPrintOverflow(), '');
+  assert.deepEqual(events.filter(event => event.startsWith('clobbered')), []);
+});
+
+test('a section cropped down to an element with only a CSS background image is printed, not skipped', async () => {
+  const { root } = await render({ sections: [
+    { section: 3, html: '  |§', startAnchor: 'a' },
+    { section: 4, html: '  |', startAnchor: 'b' },
+    { section: 5, html: '本章文字' },
+  ] });
+  assert.deepEqual(root.children.map(section => section.dataset.section), ['3', '5']);
+});
+
+test('sections arrive as JSON lines in chunks of any size and are rebuilt exactly; a cut-off line fails', async () => {
+  const sections = [{ section: 1, html: '第一段' }, { section: 2, html: '含換行\n與 "引號" 的第二段' }, { section: 3, html: '𠮷第三段' }];
+  for (const chunkSize of [1, 5, 7, 4096]) {
+    const { root, messages } = await render({ sections, chunkSize });
+    assert.equal(messages.find(msg => msg.type === 'REFLOW_RENDER_READY').error, undefined, String(chunkSize));
+    assert.deepEqual(root.children.map(section => section.textContent), sections.map(item => item.html), String(chunkSize));
+  }
+  const cut = jsonLines(sections).slice(0, -1);
+  assert.match((await render({ data: cut, chunkSize: 9 })).messages.find(msg => msg.type === 'REFLOW_RENDER_READY').error, /排版資料不完整/);
+});
+
+test('the font and image wait grows with the amount of section data', async () => {
+  const small = await render();
+  assert.ok(small.timeouts.includes(20000), JSON.stringify(small.timeouts));
+  const big = await render({ sections: [{ section: 1, html: 'x'.repeat(3 * 1024 * 1024) }], chunkSize: 256 * 1024 });
+  assert.equal(big.messages.find(msg => msg.type === 'REFLOW_RENDER_READY').error, undefined);
+  assert.ok(big.timeouts.includes(20000 + 3 * 250), JSON.stringify(big.timeouts));
+});
+
+test('橫排 images taller than the page area are scaled down to it, keeping their proportions', () => {
+  const css = read('extension/print.css');
+  assert.ok(css.includes('html:not([data-writing-mode]) img, html:not([data-writing-mode]) svg { max-height: calc(261mm - 1lh); object-fit: contain; }'));
+  // The rules every horizontal image already had are unchanged.
+  assert.ok(css.includes('img, svg { max-width: 100%; height: auto; }'));
+  assert.ok(css.includes('tr, img, svg { break-inside: avoid; }'));
+  // A4 297 mm less the 18 mm top and bottom page margins.
+  assert.match(css, /@page \{ size: A4; margin: 18mm 16mm; \}/);
+});
+
+test('print.css does not override the 直排 glyph and emphasis styles the exporter copies', () => {
+  const css = read('extension/print.css');
+  for (const prop of ['text-combine-upright', 'text-orientation', 'text-emphasis']) assert.ok(!css.includes(prop), prop);
 });

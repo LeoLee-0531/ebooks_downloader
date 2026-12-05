@@ -9,6 +9,9 @@ h1, h2, h3, h4, h5, h6 { break-after: avoid; }
 p { orphans: 3; widows: 3; }
 table { max-width: 100%; border-collapse: collapse; }
 tr, img, svg { break-inside: avoid; }
+/* 橫排: an image taller than the page area (A4 less the 18 mm margins = 261 mm) cannot be split and would be cut.
+   object-fit keeps its proportions when a width attribute fixes the width; shorter images are unchanged. */
+html:not([data-writing-mode]) img, html:not([data-writing-mode]) svg { max-height: calc(261mm - 1lh); object-fit: contain; }
 @media screen { body { padding: 18mm 16mm; } }
 /* A section in another writing mode than the root would print as one clipped page: lay it out in the root's mode. */
 .book-section[data-forced-mode] * { writing-mode: inherit !important; }

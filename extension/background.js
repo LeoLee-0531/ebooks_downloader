@@ -1,4 +1,6 @@
 importScripts('reflow-print.js');
+const DOWNLOAD_TIMEOUT_MS = 300000; // a saved PDF must reach "complete" within this long
+const IMAGE_FETCH_TIMEOUT_MS = 10000; // content.js waits a little longer for each FETCH_IMG answer
 let creatingPdfDocument;
 const pdfTransfers = new Map();
 async function ensurePdfDocument() {
@@ -46,7 +48,7 @@ function downloadAndWait(options, onId) {
       timer = setTimeout(() => {
         chrome.downloads.cancel(id).catch(() => {});
         finish(new Error('PDF 儲存逾時'));
-      }, 300000);
+      }, DOWNLOAD_TIMEOUT_MS);
       check();
     });
   });
@@ -63,6 +65,12 @@ async function handlePdfStream(msg, sender = {}) {
   const transfer = pdfTransfers.get(msg.id);
   if (transfer && transfer.tabId !== sender.tab?.id) throw new Error('PDF 傳輸來源無效');
   if (msg.type === 'PDF_STREAM_ABORT') {
+    // Stop during the save: cancel the download; PDF_STREAM_FINISH then fails and releases the buffer itself.
+    if (transfer?.finishing) {
+      transfer.cancelled = true;
+      if (transfer.downloadId != null) await chrome.downloads.cancel(transfer.downloadId).catch(() => {});
+      return { ok: true };
+    }
     // The worker map is lost on restart while the offscreen buffer may survive: always release.
     await pdfDocumentMessage({ action: 'release', id: msg.id }).catch(() => {});
     pdfTransfers.delete(msg.id);
@@ -76,7 +84,11 @@ async function handlePdfStream(msg, sender = {}) {
     transfer.finishing = true;
     try {
       const result = await pdfDocumentMessage({ action: 'finish', id: msg.id });
-      const downloadId = await downloadAndWait({ url: result.url, filename: transfer.filename, saveAs: false, conflictAction: 'uniquify' });
+      if (transfer.cancelled) throw new Error('PDF 儲存已停止');
+      const downloadId = await downloadAndWait({ url: result.url, filename: transfer.filename, saveAs: false, conflictAction: 'uniquify' }, id => {
+        transfer.downloadId = id;
+        if (transfer.cancelled) chrome.downloads.cancel(id).catch(() => {});
+      });
       return { ok: true, downloadId, bytes: result.bytes };
     } finally {
       await pdfDocumentMessage({ action: 'release', id: msg.id }).catch(() => {});
@@ -111,22 +123,24 @@ function abToB64(buf) {
 }
 
 // Only the exact endpoints content.js requests (fetchBookMeta) and the page-image host (IMG_RE).
+// These two origins are the manifest's whole host_permissions and connect-src.
 const IMAGE_ORIGIN = 'https://streaming-ebook.books.com.tw';
 const API_ORIGIN = 'https://appapi-ebook.books.com.tw';
 const API_PATHS = new Set(['/V1.7/CMSAPIApp/BookInfo', '/V1.7/CMSAPIApp/BookDownLoadURL']);
+// content.js runs only in the reader's top page (manifest content_scripts).
+const READER_ORIGIN = 'https://viewer-ebook.books.com.tw';
 function parseUrl(value) {
   try { return new URL(value); } catch { return null; }
 }
-function fromBooksPage(sender) {
-  const url = parseUrl(sender.url);
-  return url?.protocol === 'https:' && (url.hostname === 'books.com.tw' || url.hostname.endsWith('.books.com.tw'));
+function fromReaderPage(sender) {
+  return parseUrl(sender.url)?.origin === READER_ORIGIN;
 }
 
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (!msg || typeof msg.type !== 'string') return false;
   // The print page is checked against its own job in handleReflowMessage; everything else is a content script.
   const fromPrintPage = msg.type === 'REFLOW_DOCUMENT' || msg.type === 'REFLOW_RENDER_READY';
-  if (sender.id !== chrome.runtime.id || (!fromPrintPage && !fromBooksPage(sender))) {
+  if (sender.id !== chrome.runtime.id || (!fromPrintPage && !fromReaderPage(sender))) {
     sendResponse({ ok: false, error: '訊息來源無效' });
     return false;
   }
@@ -138,13 +152,13 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (msg.type === 'FETCH_IMG') {
     const url = parseUrl(msg.url);
     if (url?.origin !== IMAGE_ORIGIN) { sendResponse({ ok: false, status: 0, error: '圖片網址不在允許範圍' }); return false; }
-    fetch(url.href, { credentials: 'include', signal: AbortSignal.timeout(10000) })
+    fetch(url.href, { credentials: 'include', signal: AbortSignal.timeout(IMAGE_FETCH_TIMEOUT_MS) })
       .then(async (r) => {
         if (!r.ok) { sendResponse({ ok: false, status: r.status }); return; }
         const buf = await r.arrayBuffer();
         sendResponse({ ok: true, status: r.status, b64: abToB64(buf) });
       })
-      .catch(() => sendResponse({ ok: false, status: 0, error: '圖片請求失敗或逾時（10 秒）' }));
+      .catch(() => sendResponse({ ok: false, status: 0, error: `圖片請求失敗或逾時（${IMAGE_FETCH_TIMEOUT_MS / 1000} 秒）` }));
     return true;
   }
 

@@ -16,7 +16,8 @@ const fastRetry = (fn, ms, ...args) => setTimeout(fn, ms === RETRY_WAIT_MS ? 1 :
 function load(file, respond, extra = {}) {
   const requests = [], logs = [], downloads = [], messages = [];
   const listeners = new Set();
-  const { topWindow, ...contextExtra } = extra;
+  // `patch` rewrites the product source before it runs (only to shrink a limit a test cannot reach otherwise).
+  const { topWindow, patch = source => source, ...contextExtra } = extra;
   const window = { location: { search: '', origin: 'https://viewer-ebook.books.com.tw' },
     addEventListener(_type, fn) { listeners.add(fn); }, removeEventListener(_type, fn) { listeners.delete(fn); } };
   window.self = window; window.top = topWindow || window;
@@ -41,7 +42,7 @@ function load(file, respond, extra = {}) {
   vm.runInContext(fs.readFileSync(path.join(__dirname, '../extension/lib/pdf-lib.min.js'), 'utf8'), context);
   // The manifest loads reflow-plan.js before content.js in the same isolated world.
   vm.runInContext(fs.readFileSync(path.join(__dirname, '../extension/reflow-plan.js'), 'utf8'), context);
-  const source = fs.readFileSync(path.join(__dirname, '..', file), 'utf8');
+  const source = patch(fs.readFileSync(path.join(__dirname, '..', file), 'utf8'));
   const marker = '  // ---------- UI（只在 top frame）----------';
   assert.ok(source.includes(marker));
   vm.runInContext(source.replace(marker, `
@@ -142,6 +143,8 @@ function openReader(file, respond, pages, name, signed) {
 }
 
 const both = ['extension/content.js', 'books_capture.user.js'];
+// content.js sends one JSON line per text section, cut into REFLOW_APPEND chunks.
+const sentSections = appended => appended.map(msg => msg.data).join('').split('\n').filter(Boolean).map(line => JSON.parse(line));
 
 for (const file of both) {
   test(`${file}: whole-book download of a signed book with a blank end seeds the reader and ends at the verified last page`, async () => {
@@ -296,7 +299,33 @@ for (const file of ['extension/content.js', 'books_capture.user.js']) test(`${fi
   assert.equal(api.sanitizeName('家\u{1F468}‍\u{1F469}'), '家\u{1F468}\u{1F469}');
 });
 
-test('extension: reader request timeouts outlast the bridge worst case for each operation', async () => {
+// Named constants declared in a source file, evaluated as written (e.g. `A = 10000 + 2000`).
+function constants(file, names) {
+  const source = fs.readFileSync(path.join(__dirname, '..', file), 'utf8');
+  const values = {};
+  for (const name of names) {
+    const match = source.match(new RegExp(`\\b${name} = ([\\w\\s*+-]+)[,;]`));
+    assert.ok(match, `${file}: ${name}`);
+    values[name] = Function(...Object.keys(values), `return ${match[1]};`)(...Object.values(values));
+  }
+  return values;
+}
+
+test('extension: reader request timeouts equal the bridge\'s and leave room for its worst case', async () => {
+  const content = constants('extension/content.js', ['READER_TIMEOUT_MS', 'READER_EXPORT_TIMEOUT_MS']);
+  const bridge = constants('extension/reader-bridge.js', ['READER_TIMEOUT_MS', 'READER_EXPORT_TIMEOUT_MS', 'REPLY_MARGIN_MS',
+    'DISPLAY_MS', 'EXPORT_SECTION_MS', 'EXPORT_MS', 'ENGINE_MS']);
+  const exporter = constants('extension/reflow-export.js', ['EXPORT_MS', 'FONTS_READY_MS', 'RESOURCE_MS']);
+  assert.equal(bridge.READER_TIMEOUT_MS, content.READER_TIMEOUT_MS);
+  assert.equal(bridge.READER_EXPORT_TIMEOUT_MS, content.READER_EXPORT_TIMEOUT_MS);
+  assert.equal(bridge.EXPORT_MS, exporter.EXPORT_MS);
+  assert.ok(bridge.REPLY_MARGIN_MS > 0);
+  // One display: the engine call, then verification and re-displays, all before the caller gives up.
+  assert.ok(bridge.ENGINE_MS < bridge.DISPLAY_MS && bridge.DISPLAY_MS < content.READER_TIMEOUT_MS);
+  // An export: one display plus the whole export fit, and a retry still has a display's worth of time.
+  assert.ok(bridge.DISPLAY_MS + bridge.EXPORT_MS <= bridge.EXPORT_SECTION_MS && bridge.EXPORT_SECTION_MS < content.READER_EXPORT_TIMEOUT_MS);
+  assert.ok(exporter.FONTS_READY_MS < exporter.EXPORT_MS && exporter.RESOURCE_MS < exporter.EXPORT_MS);
+  // readerRequest really uses them.
   const delays = [];
   const { api, window, emit } = load('extension/content.js', () => ({ status: 404 }), {
     setTimeout: (fn, ms) => { delays.push(ms); return setTimeout(fn, Math.min(ms, 1e6)); },
@@ -304,9 +333,19 @@ test('extension: reader request timeouts outlast the bridge worst case for each 
   window.postMessage = msg => emit({ source: window, origin: window.location.origin,
     data: { source: 'BOOKS_DOWNLOADER_READER_RESPONSE', id: msg.id, ok: true, result: { section: 1, images: [] } } });
   await api.readerRequest('exportSection', 1);
-  assert.ok(delays.pop() > 30000 + 15000 + 35000);
+  assert.equal(delays.pop(), content.READER_EXPORT_TIMEOUT_MS);
   await api.readerRequest('page', 1);
-  assert.ok(delays.pop() > 30000 + 15000);
+  assert.equal(delays.pop(), content.READER_TIMEOUT_MS);
+});
+
+test('image waits outlast the request they wait for, in the extension and the script', () => {
+  const background = constants('extension/background.js', ['IMAGE_FETCH_TIMEOUT_MS']);
+  const content = constants('extension/content.js', ['IMAGE_FETCH_TIMEOUT_MS', 'IMAGE_WAIT_MS', 'PAGE_BUDGET_MS']);
+  assert.equal(content.IMAGE_FETCH_TIMEOUT_MS, background.IMAGE_FETCH_TIMEOUT_MS);
+  assert.ok(content.IMAGE_FETCH_TIMEOUT_MS < content.IMAGE_WAIT_MS && content.IMAGE_WAIT_MS < content.PAGE_BUDGET_MS);
+  const script = constants('books_capture.user.js', ['READER_TIMEOUT_MS', 'BRIDGE_MARGIN_MS', 'IMAGE_REQUEST_MS', 'IMAGE_WAIT_MS', 'PAGE_BUDGET_MS', 'ENGINE_MS']);
+  assert.ok(script.IMAGE_REQUEST_MS < script.IMAGE_WAIT_MS && script.IMAGE_WAIT_MS < script.PAGE_BUDGET_MS);
+  assert.ok(script.BRIDGE_MARGIN_MS > 0 && script.ENGINE_MS < script.READER_TIMEOUT_MS - script.BRIDGE_MARGIN_MS);
 });
 
 test('extension: identical section fonts are sent once per text PDF', async () => {
@@ -315,20 +354,11 @@ test('extension: identical section fonts are sent once per text PDF', async () =
   faces[2] = faces[1];
   api.setReaderRequest(async (operation, section) => ({ section, html: '<p>文</p>', fonts: faces[section], textLength: 1, images: 0 }));
   await api.downloadReflowChapters([{ name: 'c', ranges: [{ section: 1 }, { section: 2 }, { section: 3 }] }]);
-  const sent = JSON.parse(messages.filter(msg => msg.type === 'REFLOW_APPEND').map(msg => msg.data).join(''));
+  const sent = sentSections(messages.filter(msg => msg.type === 'REFLOW_APPEND'));
   assert.deepEqual(sent.map(item => item.fonts), [faces[1], '', faces[3]]);
   assert.deepEqual(sent.map(item => item.section), [1, 2, 3]);
 });
 
-for (const file of ['extension/content.js', 'books_capture.user.js']) {
-  if (file === 'books_capture.user.js') continue; // @noframes: see the frame test further down
-  test(`${file}: frames send captured URLs only to the reader origin`, () => {
-    const posted = [];
-    const { api } = load(file, () => ({ status: 404 }), { topWindow: { postMessage: (data, origin) => posted.push(origin) } });
-    api.addUrl(`${base}i-005.jpg?checksum=a`);
-    assert.deepEqual(posted, ['https://viewer-ebook.books.com.tw']);
-  });
-}
 
 for (const file of ['extension/content.js', 'books_capture.user.js']) test(`${file}: sanitizeName yields one safe path component`, () => {
   const { api } = load(file, () => ({ status: 404 }));
@@ -364,33 +394,38 @@ test('extension: fixed-layout image arrays still resolve through the same receiv
   const result=await api.readerRequest('chapter',1);assert.equal(result.images[0].page,1);
 });
 
-function receiverTest(file) {
-  test(`${file}: top frame accepts captured URLs only from https books.com.tw frames`, () => {
+// Both run only in the reader's top page (@noframes; the manifest's all_frames: false): the reader's page iframes
+// are same-origin, so the top frame reads them directly and no frame channel exists.
+for (const file of both) {
+  test(`${file}: inside a frame the script installs nothing and posts nothing`, () => {
+    const posted = [];
+    const { window } = load(file, () => ({ status: 404 }), { topWindow: { postMessage: (data, origin) => posted.push(origin) } });
+    assert.equal(window.test, undefined);
+    assert.deepEqual(posted, []);
+  });
+
+  test(`${file}: the top frame ignores captured-URL messages (no frame channel any more)`, () => {
     const { api, emit } = load(file, () => ({ status: 404 }));
-    const send = (origin, page) => emit({ origin, source: {}, data: { __bk: 'url', url: `${base}i-00${page}.jpg` } });
-    send('http://viewer-ebook.books.com.tw', 1);
-    send('https://evil.example', 2);
-    send('https://books.com.tw.evil.example', 3);
-    send('null', 4);
+    emit({ origin: 'https://viewer-ebook.books.com.tw', source: {}, data: { __bk: 'url', url: `${base}i-005.jpg` } });
     assert.equal(api.captured.size, 0);
-    send('https://viewer-ebook.books.com.tw', 5);
-    assert.deepEqual([...api.captured.keys()], [5]);
   });
 }
-receiverTest('extension/content.js');
 
-// The userscript is @noframes: the reader's page iframes are same-origin, so the top frame reads them directly.
-test('books_capture.user.js: inside a frame the script installs nothing and posts nothing', () => {
-  const posted = [];
-  const { window } = load('books_capture.user.js', () => ({ status: 404 }), { topWindow: { postMessage: (data, origin) => posted.push(origin) } });
-  assert.equal(window.test, undefined);
-  assert.deepEqual(posted, []);
-});
-
-test('books_capture.user.js: the top frame ignores captured-URL messages (no frame channel any more)', () => {
-  const { api, emit } = load('books_capture.user.js', () => ({ status: 404 }));
-  emit({ origin: 'https://viewer-ebook.books.com.tw', source: {}, data: { __bk: 'url', url: `${base}i-005.jpg` } });
-  assert.equal(api.captured.size, 0);
+test('extension: content script and site access are limited to what the reader page needs', () => {
+  const manifest = JSON.parse(fs.readFileSync(path.join(__dirname, '../extension/manifest.json'), 'utf8'));
+  const reader = ['https://viewer-ebook.books.com.tw/viewer/epub_v3/*'];
+  for (const entry of manifest.content_scripts) {
+    assert.deepEqual(entry.matches, reader, entry.js.join());
+    assert.equal(entry.all_frames, false, entry.js.join());
+  }
+  assert.deepEqual(manifest.host_permissions, ['https://streaming-ebook.books.com.tw/*', 'https://appapi-ebook.books.com.tw/*']);
+  // Every origin the worker fetches is covered; nothing else is.
+  const background = fs.readFileSync(path.join(__dirname, '../extension/background.js'), 'utf8');
+  for (const name of ['IMAGE_ORIGIN', 'API_ORIGIN']) {
+    const origin = background.match(new RegExp(`const ${name} = '([^']+)'`))[1];
+    assert.ok(manifest.host_permissions.includes(`${origin}/*`), origin);
+  }
+  assert.equal(manifest.minimum_chrome_version, '118');
 });
 
 for (const file of ['books_capture.user.js', 'extension/content.js']) {
@@ -477,7 +512,6 @@ for (const file of ['books_capture.user.js', 'extension/content.js']) {
     const url2 = `${base}i-002.jpg?checksum=book&DownloadToken=page-two`;
     const { api, requests } = load(file, url => ({ status: url === url2 ? 200 : 400, body: png }));
     api.addUrl(url1);
-    let visible = [1];
     const turns = [];
     api.setReaderRequest(async (operation, page) => {
       turns.push({ operation, page });
@@ -637,11 +671,13 @@ for (const file of ['books_capture.user.js', 'extension/content.js']) {
   });
 }
 
-for (const [file, start, end] of [['books_capture.user.js', 'GM_addStyle(`', '`);'], ['extension/content.js', 'const PANEL_CSS = `', '`;']]) {
+for (const file of ['books_capture.user.js', 'extension/content.js']) {
+  // The stylesheet the panel really injects at boot (the extension's <style id="bk-style">, the userscript's GM_addStyle),
+  // assembled from src/shared/panel-ui.js and the platform's frame CSS.
   test(`${file}: every panel CSS selector is scoped to the panel or button`, () => {
-    const source = fs.readFileSync(path.join(__dirname, '..', file), 'utf8');
-    const from = source.indexOf(start) + start.length;
-    const css = source.slice(from, source.indexOf(end, from)).replace(/\/\*[\s\S]*?\*\//g, '')
+    const injected = loadProduct(file).injectedCss();
+    assert.equal(typeof injected, 'string');
+    const css = injected.replace(/\/\*[\s\S]*?\*\//g, '')
       .replace(/@keyframes[^{]*\{(?:[^{}]*\{[^{}]*\})*[^{}]*\}/g, '');
     const selectors = [...css.matchAll(/([^{}]+)\{/g)].map(m => m[1].trim()).filter(sel => !sel.startsWith('@'));
     assert.ok(selectors.length > 50);
@@ -896,9 +932,8 @@ test('books_capture.user.js: metadata pins pdf-lib to the bundled bytes and runs
   assert.deepEqual(meta('run-at'), ['document-idle']);
   assert.match(header, /^\/\/ @noframes$/m);
   assert.deepEqual(meta('all-frames'), []);
-  const [version] = meta('version');
-  assert.equal(version, '1.3.0');
-  assert.deepEqual([...source.matchAll(/'版本 ([\d.]+)'/g)].map(m => m[1]), [version, version]);
+  // Version consistency itself is checked by scripts/release.cjs (tests/release.test.cjs).
+  assert.equal(meta('version').length, 1);
 });
 
 // Text-EPUB job whose sections export the given fonts strings; confirm answers are scripted.
@@ -909,7 +944,7 @@ function fontJob(fontsBySection, answers) {
   loaded.api.setReaderRequest(async (operation, section) => ({ section, html: '<p>文</p>', fonts: fontsBySection[section], textLength: 1, images: 0 }));
   const sent = () => {
     const appended = loaded.messages.filter(msg => msg.type === 'REFLOW_APPEND');
-    return [...new Set(appended.map(msg => msg.id))].map(id => JSON.parse(appended.filter(msg => msg.id === id).map(msg => msg.data).join('')));
+    return [...new Set(appended.map(msg => msg.id))].map(id => sentSections(appended.filter(msg => msg.id === id)));
   };
   return { ...loaded, prompts, sent };
 }
@@ -1086,5 +1121,198 @@ for (const file of ['extension/content.js', 'books_capture.user.js']) {
     assert.equal(await api.embedPageImage(pdfDoc, png), 'png');
     assert.equal(await api.embedPageImage(pdfDoc, jpg), 'jpg');
     assert.equal(await api.embedPageImage(pdfDoc, png.buffer.slice(png.byteOffset, png.byteOffset + png.byteLength)), 'png');
+  });
+}
+
+test('extension: a text PDF over the one-job limit stops during export, before anything is sent to the worker', async () => {
+  const limit = 1000; // the real limit is 384 MiB of section data (see tests/reflow.test.cjs)
+  const { api, messages, logs } = load('extension/content.js', () => ({ status: 200 }), {
+    patch: source => source.replace('const MAX_REFLOW_DATA = 384 * 1024 * 1024', `const MAX_REFLOW_DATA = ${limit}`),
+  });
+  const exported = [];
+  api.setReaderRequest(async (operation, section) => {
+    exported.push(section);
+    return { section, html: `<p>${'文'.repeat(400)}</p>`, fonts: '', textLength: 400, images: 0 };
+  });
+  api.start();
+  await assert.rejects(api.downloadReflowChapters([{ name: '書', ranges: [1, 2, 3, 4, 5].map(section => ({ section })) }], '書'),
+    /「書」的文字與圖片資料超過單一 PDF 的上限（約 0\.0 億字元），已在列印前停止。請改用分章節下載/);
+  assert.deepEqual(exported, [1, 2, 3]);
+  assert.equal(messages.filter(msg => /^REFLOW_/.test(msg.type)).length, 0);
+  assert.match(api.diagnosticLines.join('\n'), /\[REFLOW_TOO_LARGE\] section 3/);
+  assert.ok(!logs.some(log => log.cls === 'bk-ok'));
+});
+
+test('extension: a text PDF under the limit is sent as one JSON line per section in chunks of at most 256 Ki characters', async () => {
+  const { api, messages } = load('extension/content.js', () => ({ status: 200 }));
+  const big = `<p>${'字'.repeat(300 * 1024)}</p>`;
+  api.setReaderRequest(async (operation, section) => ({ section, html: section === 2 ? big : '<p>短</p>', fonts: '', textLength: 1, images: 0 }));
+  await api.downloadReflowChapters([{ name: '書', ranges: [{ section: 1 }, { section: 2 }, { section: 3 }] }], '書');
+  const appended = messages.filter(msg => msg.type === 'REFLOW_APPEND');
+  assert.ok(appended.every(msg => msg.data.length <= 256 * 1024));
+  assert.deepEqual(appended.map(msg => msg.index), appended.map((_, i) => i));
+  assert.deepEqual(sentSections(appended).map(item => [item.section, item.html.length]), [[1, 8], [2, big.length], [3, 8]]);
+});
+
+test('extension: stop while the PDF is being saved ends the job at once and cancels the save', async () => {
+  const sent = [];
+  let finishSeen = false;
+  const chrome = { runtime: { id: 'test', sendMessage(msg, reply) {
+    sent.push(msg.type);
+    if (msg.type === 'FETCH_IMG') return reply({ ok: true, status: 200, b64: png.toString('base64') });
+    if (msg.type === 'PDF_STREAM_FINISH') { finishSeen = true; return; } // the download never completes
+    reply({ ok: true });
+  } } };
+  const { api, logs } = load('extension/content.js', () => ({ status: 200, body: png }), { chrome, btoa });
+  api.useRealDownloadPdf();
+  api.addUrl(`${base}i-001.jpg`);
+  api.start();
+  const run = api.downloadChapters([{ name: 'first', start: 1, end: 1 }, { name: 'second', start: 1, end: 1 }]);
+  await until(() => finishSeen);
+  const stopped = Date.now();
+  api.stop();
+  await assert.rejects(run, { name: 'AbortError' });
+  assert.ok(Date.now() - stopped < 500);
+  assert.deepEqual(sent.filter(type => type.startsWith('PDF_STREAM_')), ['PDF_STREAM_START', 'PDF_STREAM_CHUNK', 'PDF_STREAM_FINISH', 'PDF_STREAM_ABORT']);
+  assert.ok(!logs.some(log => log.cls === 'bk-ok'), JSON.stringify(logs));
+});
+
+// ---------- The whole product, panel included: button handler → withProgress → download → save ----------
+// A minimal DOM: elements are plain objects; ids inside innerHTML strings become elements of their own.
+function fakeDom() {
+  const byId = new Map();
+  const make = tag => {
+    const el = {
+      tagName: tag.toUpperCase(), children: [], style: {}, dataset: {}, listeners: {}, value: '', disabled: false,
+      textContent: '', scrollTop: 0, parts: new Map(),
+      classList: { add() {}, remove() {}, toggle() {} },
+      addEventListener(type, fn) { (this.listeners[type] ||= []).push(fn); },
+      removeEventListener() {},
+      appendChild(child) { this.children.push(child); if (child.id) byId.set(child.id, child); return child; },
+      // innerHTML: only the ids matter; `querySelector` returns one stable child per selector.
+      set innerHTML(html) {
+        this.html = html; this.children = []; this.parts.clear();
+        for (const [, id] of String(html).matchAll(/id="([^"]+)"/g)) byId.set(id, Object.assign(make('div'), { id }));
+      },
+      get innerHTML() { return this.html || ''; },
+      querySelector(selector) { if (!this.parts.has(selector)) this.parts.set(selector, make('span')); return this.parts.get(selector); },
+      querySelectorAll: () => [],
+      click() { for (const fn of this.listeners.click || []) fn({ target: this }); },
+      remove() {},
+    };
+    return el;
+  };
+  const document = {
+    documentElement: make('html'), body: make('body'), head: make('head'),
+    getElementById: id => byId.get(id) || null,
+    createElement: make,
+    querySelector: selector => (byId.get(selector) || byId.set(selector, make('div')).get(selector)),
+    querySelectorAll: () => [],
+    addEventListener() {},
+  };
+  for (const root of [document.documentElement, document.body]) root.appendChild = function (child) { this.children.push(child); if (child.id) byId.set(child.id, child); return child; };
+  const panelLog = () => (byId.get('bk-log')?.children || []).map(line => line.querySelector('span').textContent);
+  return { document, byId, panelLog };
+}
+
+// Runs the complete file on a fresh fakeReader page. The extension talks to the real reader-bridge.js over the page's
+// postMessage and to a fake service worker; the userscript uses the page through unsafeWindow and fake GM_* APIs.
+function loadProduct(file, { finish = true } = {}) {
+  const reader = fakeReader(5);
+  const { document, byId, panelLog } = fakeDom();
+  const listeners = new Set(), sent = [], saved = [], gmPending = [], styles = [];
+  // One page window shared by the bridge (MAIN world) and the content script, as in Chrome.
+  Object.assign(reader.window, {
+    location: { ...reader.window.location, hostname: 'viewer-ebook.books.com.tw' },
+    addEventListener(type, fn) { if (type === 'message') listeners.add(fn); },
+    removeEventListener(type, fn) { listeners.delete(fn); },
+    postMessage(data) { setTimeout(() => { for (const fn of [...listeners]) fn({ source: reader.window, origin: reader.window.location.origin, data }); }); },
+  });
+  const blobs = new Map();
+  class TestURL extends URL {
+    static createObjectURL(blob) { const url = `blob:test/${blobs.size}`; blobs.set(url, blob); return url; }
+    static revokeObjectURL() {}
+  }
+  let chunks = [];
+  const image = () => png;
+  const context = vm.createContext({
+    Uint8Array, URL: TestURL, URLSearchParams, AbortController, DOMException, Blob, document,
+    MutationObserver: class { observe() {} }, setInterval() {}, clearInterval, clearTimeout,
+    // withProgress keeps a failed or stopped job's message up for 1.5 s; tests shorten that and the retry wait.
+    setTimeout: (fn, ms, ...args) => fastRetry(fn, ms === 1500 ? 1 : ms, ...args),
+    console: { debug() {} }, atob: value => Buffer.from(value, 'base64').toString('binary'), btoa,
+    chrome: { runtime: { id: 'test', onMessage: { addListener() {} }, sendMessage(msg, reply) {
+      sent.push(msg.type);
+      if (msg.type === 'FETCH_IMG') return reply({ ok: true, status: 200, b64: image(msg.url).toString('base64') });
+      if (msg.type === 'PDF_STREAM_START') { chunks = []; saved.push({ name: msg.filename }); }
+      if (msg.type === 'PDF_STREAM_CHUNK') chunks.push(Buffer.from(msg.b64, 'base64'));
+      if (msg.type === 'PDF_STREAM_FINISH') {
+        if (!finish) return; // the browser download never completes
+        saved.at(-1).bytes = Buffer.concat(chunks);
+        return reply({ ok: true, downloadId: 1, bytes: saved.at(-1).bytes.length });
+      }
+      reply({ ok: true });
+    } } },
+    GM_addStyle(css) { styles.push(css); },
+    GM_xmlhttpRequest(options) { setTimeout(() => options.onload({ status: 200, response: Uint8Array.from(image(options.url)).buffer })); },
+    GM_download(options) {
+      const entry = { name: options.name };
+      saved.push(entry);
+      gmPending.push(options);
+      if (finish) blobs.get(options.url).arrayBuffer().then(buffer => { entry.bytes = Buffer.from(buffer); options.onload(); });
+      return { abort() {} };
+    },
+  });
+  if (file === 'extension/content.js') {
+    vm.runInContext(fs.readFileSync(path.join(__dirname, '../extension/reader-bridge.js'), 'utf8'), vm.createContext({
+      window: reader.window, URLSearchParams, clearTimeout, setTimeout: (fn, ms) => setTimeout(fn, ms >= 30000 ? ms : Math.min(ms, 1)),
+    }));
+    context.window = reader.window;
+    vm.runInContext(fs.readFileSync(path.join(__dirname, '../extension/lib/pdf-lib.min.js'), 'utf8'), context);
+    vm.runInContext(fs.readFileSync(path.join(__dirname, '../extension/reflow-plan.js'), 'utf8'), context);
+  } else {
+    const window = { location: reader.window.location, addEventListener() {}, removeEventListener() {} };
+    window.top = window.self = window;
+    Object.assign(context, { window, unsafeWindow: reader.window });
+    vm.runInContext(fs.readFileSync(path.join(__dirname, '../extension/lib/pdf-lib.min.js'), 'utf8'), context);
+  }
+  vm.runInContext(fs.readFileSync(path.join(__dirname, '..', file), 'utf8'), context);
+  const diagnostics = () => byId.get('bk-debug-log')?.textContent || '';
+  const injectedCss = () => file === 'extension/content.js' ? byId.get('bk-style')?.textContent : styles.at(-1);
+  return { byId, panelLog, saved, sent, gmPending, diagnostics, injectedCss, ended: () => /\[END\] 工作結束/.test(diagnostics()) };
+}
+
+for (const file of both) {
+  test(`${file}: the panel's whole-book button runs the download through withProgress and saves one PDF`, async () => {
+    const product = loadProduct(file);
+    const { byId } = product;
+    assert.ok(byId.get('bk-fab'), 'the floating button is added at boot');
+    byId.get('bk-whole-title').value = 'Book';
+    const button = byId.get('bk-whole-btn');
+    button.click();
+    // withProgress: the button is hidden and Stop enabled while the job runs.
+    assert.equal(button.style.display, 'none');
+    assert.equal(byId.get('bk-stop').disabled, false);
+    await until(product.ended);
+    assert.deepEqual(product.saved.map(entry => entry.name), ['Book.pdf']);
+    assert.equal((await PDFLib.PDFDocument.load(product.saved[0].bytes)).getPageCount(), 5);
+    const saved = file === 'extension/content.js' ? 'Book：已產生 PDF（5 頁）' : 'Book：已儲存 PDF（5 頁）';
+    assert.deepEqual(product.panelLog(), [saved, '完成：1/1 個 PDF']);
+    assert.match(product.diagnostics(), /\[START\] 版本 \d+\.\d+\.\d+/);
+    // …and everything is restored afterwards.
+    assert.deepEqual([button.style.display, byId.get('bk-stop').disabled, byId.get('bk-progress').style.display], ['', true, 'none']);
+  });
+
+  test(`${file}: the panel's Stop button ends a job that is waiting for the PDF to be saved`, async () => {
+    const product = loadProduct(file, { finish: false });
+    const { byId } = product;
+    byId.get('bk-whole-title').value = 'Book';
+    byId.get('bk-whole-btn').click();
+    await until(() => product.sent.includes('PDF_STREAM_FINISH') || product.gmPending.length);
+    byId.get('bk-stop').click();
+    await until(product.ended);
+    assert.deepEqual(product.panelLog(), ['已停止下載。']);
+    if (file === 'extension/content.js') assert.equal(product.sent.at(-1), 'PDF_STREAM_ABORT');
+    assert.equal(byId.get('bk-whole-btn').style.display, '');
   });
 }

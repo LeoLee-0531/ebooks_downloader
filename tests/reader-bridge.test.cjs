@@ -2,6 +2,9 @@ const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const vm = require('node:vm');
+const path = require('node:path');
+// Paths are relative to the repository root, whatever the working directory.
+const read = file => fs.readFileSync(path.join(__dirname, '..', file), 'utf8');
 
 function setup({ initial = 34, delay = 0, wrongImage = false, wrongLocation = false, fail = false, offset = 0, reflowable = false } = {}) {
   let page = initial, location = initial, requests = [], listener;
@@ -48,7 +51,7 @@ function setup({ initial = 34, delay = 0, wrongImage = false, wrongLocation = fa
   };
   window.top = window.self = window;
   const context = vm.createContext({ window, URLSearchParams, setTimeout: (fn, ms) => setTimeout(fn, ms >= 30000 ? ms : Math.min(ms, 1)), clearTimeout, Promise, Map, Set, Number, Object });
-  vm.runInContext(fs.readFileSync('extension/reader-bridge.js', 'utf8'), context);
+  vm.runInContext(read('extension/reader-bridge.js'), context);
   let serial = 0;
   function send(operation, index) {
     const id = String(++serial);
@@ -311,14 +314,17 @@ test('a section document replaced during both export attempts fails loudly inste
 const XLINK = 'http://www.w3.org/1999/xlink';
 const base = 'https://streaming-ebook.books.com.tw/book/item/';
 const bridgeSources = {
-  'extension/reader-bridge.js': () => fs.readFileSync('extension/reader-bridge.js', 'utf8'),
+  'extension/reader-bridge.js': () => read('extension/reader-bridge.js'),
   // The userscript calls its bridge directly: the installed function is exposed as `request`.
   'books_capture.user.js': () => {
-    const source = fs.readFileSync('books_capture.user.js', 'utf8');
+    const source = read('books_capture.user.js');
     const from = source.indexOf('function installBooksReaderBridge');
     const to = source.indexOf('const readerBridge = installBooksReaderBridge(pageWindow);', from);
     assert.ok(from >= 0 && to > from);
-    return `${source.slice(from, to)}globalThis.request = installBooksReaderBridge(window);`;
+    // The bridge's deadline derives from the script's reader timeout, declared before it.
+    const timeouts = source.match(/^ {2}const READER_TIMEOUT_MS = \d+, BRIDGE_MARGIN_MS = \d+;$/m);
+    assert.ok(timeouts);
+    return `${timeouts[0]}\n${source.slice(from, to)}globalThis.request = installBooksReaderBridge(window);`;
   },
 };
 function namedBook(names, { file = 'extension/reader-bridge.js', svg = [], url: makeUrl, extra = {} } = {}) {
